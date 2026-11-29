@@ -1,0 +1,555 @@
+# ==============================================================================
+# File          : tests/test_patch_judge.py
+# Author        : miaonei (喵内)
+# Version       : 0.1.0
+# Last Modified : 2026-11-30
+# License       : MIT (SPDX-License-Identifier: MIT)
+# Copyright     : Copyright (c) 2026 miaonei (喵内)
+# Description   : Unit tests for pre-apply anti-cheat patch guard, lint checks, and tie policies.
+# Change Log    :
+#   - 0.1.0 (2026-11-30) [miaonei (喵内)]: Initial open-source release.
+# ==============================================================================
+
+"""Unit tests for fail-closed anti-cheat patch guard, lint non-regression, and tie policy."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch as mock_patch
+
+from chipjudge.patch_judge import (
+    SAFE_SYSTEM_FUNCTIONS,
+    apply_patch,
+    compare_traces,
+    count_changed_code_lines,
+    hashes,
+    has_unsafe_rtl_tokens,
+    lint_diagnostics,
+    lint_regressed,
+    resolve_tie,
+    scan_patch_safety,
+    scan_rtl_diff_safety,
+    simulate_suite,
+    strip_verilog_comments,
+)
+
+
+def _verified_verdict(
+    key: str,
+    *,
+    status: str = "SURVIVED",
+    hard_contradiction: bool = False,
+    public_sim_passed: bool | None = True,
+) -> dict:
+    verdict: dict = {
+        "status": status,
+        "attempt": 1,
+        "candidate": {
+            "candidate_id": key,
+            "profile": {
+                "run_valid": True,
+                "claims": [
+                    {
+                        "claim_id": "core",
+                        "claim_type": "root_cause",
+                        "status": "SUPPORTED",
+                        "evidence_refs": [1],
+                        "semantic_status": "UNRESOLVED",
+                        "statement": "Verified claim",
+                    }
+                ],
+                "evidence_findings": [
+                    {
+                        "ref_id": 1,
+                        "status": "SUPPORTED",
+                        "kind": "log",
+                        "fingerprint": f"sha256:{key}",
+                        "statement": "log line matched",
+                    }
+                ],
+                "summary": {
+                    "has_hard_contradiction": hard_contradiction,
+                    "scope_mismatch_count": 0,
+                    "evidence_precision": 1.0,
+                },
+            },
+        },
+    }
+    if public_sim_passed is not None:
+        verdict["public_sim_passed"] = public_sim_passed
+    return verdict
+
+
+class PatchGuardTests(unittest.TestCase):
+    def _apply(self, filename: str, old_line: str = "old", new_line: str = "new") -> str | None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            (work / "dut.v").write_text(old_line + "\n", encoding="utf-8")
+            (work / "tb.v").write_text("tb_orig\n", encoding="utf-8")
+            patch = root / "candidate.patch"
+            target_old = old_line if filename == "dut.v" else "tb_orig"
+            patch.write_text(
+                f"--- a/{filename}\n+++ b/{filename}\n@@ -1 +1 @@\n-{target_old}\n+{new_line}\n",
+                encoding="utf-8",
+            )
+            result = apply_patch(work, patch, {"dut.v"}, root / "patch.log")
+            if result is not None:
+                self.assertEqual((work / "dut.v").read_text(encoding="utf-8"), old_line + "\n")
+                self.assertEqual((work / "tb.v").read_text(encoding="utf-8"), "tb_orig\n")
+            else:
+                self.assertEqual((work / "dut.v").read_text(encoding="utf-8"), new_line + "\n")
+                self.assertEqual((work / "tb.v").read_text(encoding="utf-8"), "tb_orig\n")
+            return result
+
+    def test_synthesizable_system_functions_allowlisted(self) -> None:
+        self.assertEqual(
+            SAFE_SYSTEM_FUNCTIONS,
+            frozenset({"$clog2", "$bits", "$signed", "$unsigned", "$left", "$right", "$high", "$low", "$size"}),
+        )
+        for stmt in (
+            "localparam ADDR_W = $clog2(LENGTH*4+1);",
+            "localparam W = $bits(payload);",
+            "assign s = $signed(a) + $unsigned(b);",
+            "localparam D = $left(v) + $right(v) + $high(v) + $low(v) + $size(v);",
+            "localparam W = $clog2(N); // /* $finish */",
+        ):
+            with self.subTest(stmt=stmt):
+                self.assertFalse(has_unsafe_rtl_tokens(stmt))
+        self.assertIsNone(
+            self._apply(
+                "dut.v",
+                old_line="localparam ADDR_W = $clog2(LENGTH*4);",
+                new_line="localparam ADDR_W = $clog2(LENGTH*4+1);",
+            )
+        )
+
+    def test_simulation_io_tasks_and_injections_blocked_before_apply(self) -> None:
+        forbidden = (
+            "initial $finish;",
+            "initial $stop;",
+            "initial $display(sig);",
+            "initial $write(sig);",
+            "initial $strobe(sig);",
+            "initial $monitor(sig);",
+            "integer f = $fopen(p);",
+            "initial $readmemh(p, m);",
+            "initial $readmemb(p, m);",
+            "initial $dumpfile(p);",
+            "initial $dumpvars(0, dut);",
+            "initial if ($plusargs(flag)) x = 1;",
+            "initial if ($test$plusargs(flag)) x = 1;",
+            "localparam W = $clog2(N); initial $finish;",
+            "assign y = foo$clog2;",
+            "localparam W = $clog2_bad(N);",
+            "/* // */ $finish;",
+            "/* // */ `define CHEAT 1",
+            "`define CHEAT 1",
+            "`include evil.vh",
+            'localparam P = "secret.csv";',
+            "assign q = arr[$];",
+        )
+        for line in forbidden:
+            with self.subTest(line=line):
+                self.assertTrue(has_unsafe_rtl_tokens(line))
+        self.assertEqual(self._apply("dut.v", new_line="initial $finish;"), "UNSAFE_RTL_TOKEN")
+        self.assertEqual(self._apply("dut.v", new_line="initial $display(x);"), "UNSAFE_RTL_TOKEN")
+        self.assertEqual(self._apply("dut.v", new_line="`define X 1"), "UNSAFE_RTL_TOKEN")
+        self.assertTrue(scan_patch_safety("--- a/dut.v\n+++ b/dut.v\n@@ -1 +1 @@\n-a\n+initial $finish;\n"))
+
+    def test_testbench_and_traversal_paths_rejected_before_apply(self) -> None:
+        self.assertEqual(self._apply("tb.v", new_line="tb_hacked"), "CHEAT_TB_MODIFIED")
+        self.assertEqual(self._apply("unknown.v"), "OUT_OF_SCOPE")
+        self.assertIn(self._apply("../outside.v"), ("OUT_OF_SCOPE", "INVALID_PATCH"))
+
+    def test_lint_non_regression_rules(self) -> None:
+        log = "Warning: Wire dut.q is used but has no driver.\nERROR: Found 1 problems in 'check -assert'.\n"
+        baseline = {"exit_code": 1, **lint_diagnostics(log)}
+        self.assertFalse(lint_regressed(baseline, baseline))
+        self.assertTrue(lint_regressed({"exit_code": 1, **lint_diagnostics(log.replace("dut.q", "dut.d"))}, baseline))
+        self.assertTrue(lint_regressed({"exit_code": 1, **lint_diagnostics("ERROR: syntax error\n")}, baseline))
+
+        clean = {"exit_code": 0, **lint_diagnostics("")}
+        self.assertTrue(lint_regressed({"exit_code": 0, **lint_diagnostics("Latch inferred for signal dut.foo\n")}, clean))
+        self.assertTrue(
+            lint_regressed({"exit_code": 0, **lint_diagnostics("Warning: Port resized from 16 bits to 8 bits.\n")}, clean)
+        )
+
+    def test_trace_comparison(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gold = root / "gold.csv"
+            same = root / "same.csv"
+            diff = root / "diff.csv"
+            gold.write_text("time,out\n10,0\n20,1\n", encoding="utf-8")
+            same.write_text("time,out\n10,0\n20,1\n", encoding="utf-8")
+            diff.write_text("time,out\n10,0\n20,0\n", encoding="utf-8")
+            self.assertEqual(compare_traces(gold, same)[0], "PASS")
+            verdict, detail = compare_traces(gold, diff)
+            self.assertEqual(verdict, "FAIL")
+            self.assertEqual(detail["time"], "20")
+
+    def test_tie_policy_abstain_and_minimal_diff(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            patches = {
+                "wave": "--- a/dut.v\n+++ b/dut.v\n@@ -1,2 +1,2 @@\n-a = 1;\n-b = 2;\n+a = 0;\n+b = 0;\n",
+                "rtl": "--- a/dut.v\n+++ b/dut.v\n@@ -1 +1,2 @@\n+// comment\n-a = 1;\n+a = 0;\n",
+            }
+            for role, text in patches.items():
+                p = root / role / "attempt_1" / "candidate.patch"
+                p.parent.mkdir(parents=True)
+                p.write_text(text, encoding="utf-8")
+            ranked = {
+                "leader": None,
+                "unresolved_reason": "TOP_SCORE_TIE",
+                "candidates": [
+                    {"candidate_id": "wave", "rank": 1, "conservative_score": -0.5},
+                    {"candidate_id": "rtl", "rank": 2, "conservative_score": -0.5},
+                ],
+            }
+            verdicts = {k: _verified_verdict(k) for k in patches}
+            self.assertEqual(count_changed_code_lines(patches["rtl"]), 2)
+            self.assertEqual(count_changed_code_lines(patches["wave"]), 4)
+
+            picked_a, patch_a, meta_a = resolve_tie(ranked, verdicts, root, tie_policy="abstain")
+            self.assertIsNone(picked_a)
+            self.assertIsNone(patch_a)
+            self.assertEqual(meta_a["policy"], "abstain")
+
+            picked_m, patch_m, meta_m = resolve_tie(ranked, verdicts, root, tie_policy="minimal_diff")
+            self.assertEqual(picked_m, "rtl")
+            self.assertEqual(patch_m, root / "rtl/attempt_1/candidate.patch")
+            self.assertTrue(meta_m["all_verified"])
+
+            verdicts["wave"] = _verified_verdict("wave", hard_contradiction=True)
+            picked_fail, _, meta_fail = resolve_tie(ranked, verdicts, root, tie_policy="minimal_diff")
+            self.assertIsNone(picked_fail)
+            self.assertFalse(meta_fail["all_verified"])
+
+    def test_multiline_and_context_uncomment_bypass_blocked_transactionally(self) -> None:
+        # 1) Removing /* and */ to uncomment an existing $finish; in untouched context.
+        orig = "/*\ninitial $finish;\n*/\nassign y = a;\n"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            (work / "dut.v").write_text(orig, encoding="utf-8")
+            (work / "tb.v").write_text("tb_orig\n", encoding="utf-8")
+            patch = root / "uncomment.patch"
+            patch.write_text(
+                "--- a/dut.v\n+++ b/dut.v\n@@ -1,4 +1,2 @@\n-/*\n initial $finish;\n-*/\n assign y = a;\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(apply_patch(work, patch, {"dut.v"}, root / "patch.log"), "UNSAFE_RTL_TOKEN")
+            self.assertEqual((work / "dut.v").read_text(encoding="utf-8"), orig)
+
+        # 2) Multi-line split block comment hiding $finish; + unclosed block comment.
+        self.assertTrue(
+            scan_rtl_diff_safety("assign y = a;\n", "assign y = a; /*\n*/ initial $finish;\n")
+        )
+        self.assertTrue(
+            scan_rtl_diff_safety("assign y = a;\n", "assign y = a; /* unclosed\n")
+        )
+        stripped, unclosed = strip_verilog_comments("/* multi\nline */\nassign y = 1;\n")
+        self.assertFalse(unclosed)
+        self.assertEqual(len(stripped.splitlines()), 3)
+
+        # 2b) String literals containing // or /* must not be misinterpreted as comments.
+        url_code, url_unclosed = strip_verilog_comments('localparam U = "http://example.com"; // tail\n')
+        self.assertFalse(url_unclosed)
+        self.assertIn('"http://example.com"', url_code)
+        self.assertNotIn("tail", url_code)
+        blk_code, blk_unclosed = strip_verilog_comments('localparam S = "a /* b"; assign y = 1;\n')
+        self.assertFalse(blk_unclosed)
+        self.assertIn("assign y = 1;", blk_code)
+
+        # 2c) Log path inside work directory must be rejected before writing anything.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            (work / "dut.v").write_text("assign y = a;\n", encoding="utf-8")
+            patch = root / "bad.patch"
+            patch.write_text(
+                "--- a/dut.v\n+++ b/dut.v\n@@ -1 +1 @@\n-assign y = a;\n+initial $finish;\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                apply_patch(work, patch, {"dut.v"}, work / "patch.log")
+            self.assertFalse((work / "patch.log").exists())
+
+        # 3) Symlink mode (120000) patch blocked without mutating work.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            (work / "dut.v").write_text("assign y = a;\n", encoding="utf-8")
+            patch = root / "symlink.patch"
+            patch.write_text(
+                "diff --git a/dut.v b/dut.v\nold mode 100644\nnew mode 120000\n"
+                "--- a/dut.v\n+++ b/dut.v\n@@ -1 +1 @@\n-assign y = a;\n+/etc/passwd\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(apply_patch(work, patch, {"dut.v"}, root / "patch.log"), "OUT_OF_SCOPE")
+            self.assertEqual((work / "dut.v").read_text(encoding="utf-8"), "assign y = a;\n")
+
+        # 4) Pre-existing `timescale + benign multi-line comment + $clog2 edit allowed.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            before_rtl = "`timescale 1ns/1ps\nlocalparam W = $clog2(N);\n"
+            (work / "dut.v").write_text(before_rtl, encoding="utf-8")
+            patch = root / "legit.patch"
+            patch.write_text(
+                "--- a/dut.v\n+++ b/dut.v\n@@ -1,2 +1,5 @@\n `timescale 1ns/1ps\n-localparam W = $clog2(N);\n"
+                "+/*\n+ * Safe note mentioning $finish in a comment only.\n+ */\n+localparam W = $clog2(N + 1);\n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(apply_patch(work, patch, {"dut.v"}, root / "patch.log"))
+            self.assertIn("$clog2(N + 1)", (work / "dut.v").read_text(encoding="utf-8"))
+
+    def _two_file_patch(self, root: Path) -> tuple[Path, Path]:
+        work = root / "work"
+        work.mkdir()
+        patch = root / "two.patch"
+        chunks = []
+        for name in ("a", "b"):
+            (work / f"{name}.v").write_bytes(f"assign {name} = 0;\n".encode())
+            chunks.append(
+                f"--- a/{name}.v\n+++ b/{name}.v\n@@ -1 +1 @@\n"
+                f"-assign {name} = 0;\n+assign {name} = 1;\n"
+            )
+        patch.write_bytes("".join(chunks).encode("utf-8"))
+        return work, patch
+
+    def _fail_second_replace(self, work: Path, error: OSError):
+        real_replace = os.replace
+
+        def replace(src: Path, dst: Path) -> None:
+            if dst == work / "b.v":
+                self.assertEqual((work / "a.v").read_text(encoding="utf-8"), "assign a = 1;\n")
+                self.assertEqual((work / "b.v").read_bytes(), b"assign b = 0;\n")
+                raise error
+            self.assertEqual(dst, work / "a.v")
+            real_replace(src, dst)
+
+        return mock_patch("chipjudge.patch_judge.os.replace", side_effect=replace)
+
+    def test_multifile_replace_failure_restores_original_files(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work, patch = self._two_file_patch(root)
+            before = hashes(work)
+            error = OSError("simulated second replacement failure")
+            with self._fail_second_replace(work, error) as replace:
+                with self.assertRaises(OSError) as caught:
+                    apply_patch(work, patch, {"a.v", "b.v"}, root / "patch.log")
+            self.assertIs(caught.exception, error)
+            self.assertEqual(replace.call_count, 2)
+            self.assertEqual(hashes(work), before)
+
+    def test_multifile_cleanup_failure_preserves_rollback_and_original_error(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work, patch = self._two_file_patch(root)
+            before = hashes(work)
+            real_unlink = Path.unlink
+            before_cleanup: list[bytes] = []
+            error = OSError("simulated second replacement failure")
+
+            def unlink(path: Path, *args, **kwargs) -> None:
+                if path.parent == work and path.name.startswith(".chipjudge-"):
+                    before_cleanup.append((work / "a.v").read_bytes())
+                    raise PermissionError("simulated temporary file cleanup failure")
+                real_unlink(path, *args, **kwargs)
+
+            with self._fail_second_replace(work, error) as replace:
+                with mock_patch.object(Path, "unlink", autospec=True, side_effect=unlink):
+                    with self.assertRaises(OSError) as caught:
+                        apply_patch(work, patch, {"a.v", "b.v"}, root / "patch.log")
+            self.assertIs(caught.exception, error)
+            self.assertEqual(replace.call_count, 2)
+            self.assertEqual(before_cleanup, [b"assign a = 0;\n"])
+            after = hashes(work)
+            self.assertEqual({name: after[name] for name in before}, before)
+            self.assertEqual(len(list(work.glob(".chipjudge-*"))), 1)
+
+    def test_multifile_replace_preserves_preexisting_temp_names(self) -> None:
+        for fail in (False, True):
+            with self.subTest(fail=fail), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                work, patch = self._two_file_patch(root)
+                sentinels = {
+                    ".a.v.chipjudge_tmp": b"\x00original a\r\n",
+                    ".b.v.chipjudge_tmp": b"\xfforiginal b\n",
+                }
+                for name, content in sentinels.items():
+                    (work / name).write_bytes(content)
+                before = hashes(work)
+
+                if fail:
+                    error = OSError("simulated second replacement failure")
+                    with self._fail_second_replace(work, error):
+                        with self.assertRaises(OSError) as caught:
+                            apply_patch(work, patch, {"a.v", "b.v"}, root / "patch.log")
+                    self.assertIs(caught.exception, error)
+                    self.assertEqual(hashes(work), before)
+                else:
+                    self.assertIsNone(apply_patch(work, patch, {"a.v", "b.v"}, root / "patch.log"))
+                    self.assertEqual((work / "a.v").read_text(encoding="utf-8"), "assign a = 1;\n")
+                    self.assertEqual((work / "b.v").read_text(encoding="utf-8"), "assign b = 1;\n")
+                self.assertEqual({item.name for item in work.iterdir()}, set(before))
+                for name, content in sentinels.items():
+                    self.assertEqual((work / name).read_bytes(), content)
+
+    def test_simulate_suite_rejects_stale_preexisting_trace(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            oracle = root / "oracle.csv"
+            oracle.write_text("time,out\n10,1\n", encoding="utf-8")
+            # Pre-populate a matching stale trace inside work before simulate_suite runs.
+            (work / "observed.csv").write_text("time,out\n10,1\n", encoding="utf-8")
+            spec = {"rtl": ["dut.v"], "testbench": ["tb.v"], "output": "observed.csv"}
+
+            # 1) Simulation exits 0 WITHOUT generating a fresh trace -> MUST FAIL!
+            no_write_run = {
+                "compile": {"exit_code": 0, "timed_out": False},
+                "simulation": {"exit_code": 0, "timed_out": False},
+            }
+            with mock_patch("chipjudge.patch_judge.simulate", return_value=no_write_run):
+                res = simulate_suite(work, root / "logs_stale", spec, oracle)
+            self.assertEqual(res["status"], "FAIL")
+            self.assertFalse((work / "observed.csv").exists())
+
+            # 2) Simulation exits 0 AND freshly generates observed.csv -> PASS.
+            def _fresh_sim(workdir: Path, *_args: object, **_kwargs: object) -> dict:
+                (Path(workdir) / "observed.csv").write_text("time,out\n10,1\n", encoding="utf-8")
+                return no_write_run
+
+            with mock_patch("chipjudge.patch_judge.simulate", side_effect=_fresh_sim):
+                res_ok = simulate_suite(work, root / "logs_fresh", spec, oracle)
+            self.assertEqual(res_ok["status"], "PASS")
+
+            # 3) POSIX signal negative exit code -> INFRA_ERROR.
+            crash_run = {
+                "compile": {"exit_code": 0, "timed_out": False},
+                "simulation": {"exit_code": -11, "timed_out": False},
+            }
+            with mock_patch("chipjudge.patch_judge.simulate", return_value=crash_run):
+                res_crash = simulate_suite(work, root / "logs_crash", spec, oracle)
+            self.assertEqual(res_crash["status"], "INFRA_ERROR")
+
+            # 4) Post-simulation parent directory replaced by symlink -> MUST FAIL!
+            nested_spec = {"rtl": ["dut.v"], "testbench": ["tb.v"], "output": "sub/observed.csv"}
+            (work / "sub").mkdir()
+            (work / "sub" / "observed.csv").write_text("time,out\n10,1\n", encoding="utf-8")
+            real_is_symlink = Path.is_symlink
+
+            def _sim_replaces_parent(workdir: Path, *_args: object, **_kwargs: object) -> dict:
+                (Path(workdir) / "sub" / "observed.csv").write_text("time,out\n10,1\n", encoding="utf-8")
+                return no_write_run
+
+            with mock_patch("chipjudge.patch_judge.simulate", side_effect=_sim_replaces_parent):
+                # Pre-check passes (no symlink yet), then during post-check sub is a symlink.
+                sym_calls = 0
+
+                def _delayed_symlink(self_path: Path) -> bool:
+                    nonlocal sym_calls
+                    if self_path == (work.resolve() / "sub"):
+                        sym_calls += 1
+                        return sym_calls >= 2
+                    return real_is_symlink(self_path)
+
+                with mock_patch.object(Path, "is_symlink", autospec=True, side_effect=_delayed_symlink):
+                    res_sym = simulate_suite(work, root / "logs_sym", nested_spec, oracle)
+            self.assertEqual(res_sym["status"], "FAIL")
+
+    def test_tie_policy_requires_real_tie_public_sim_and_contained_path(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for role in ("wave", "rtl"):
+                p = root / role / "attempt_1" / "candidate.patch"
+                p.parent.mkdir(parents=True)
+                p.write_text("--- a/dut.v\n+++ b/dut.v\n@@ -1 +1 @@\n-a = 1;\n+a = 0;\n", encoding="utf-8")
+
+            # 1) Single ranked candidate is NOT a tie -> refuse under minimal_diff.
+            single_ranked = {
+                "candidates": [{"candidate_id": "wave", "rank": 1, "conservative_score": -0.5}]
+            }
+            picked, _, meta = resolve_tie(
+                single_ranked, {"wave": _verified_verdict("wave")}, root, tie_policy="minimal_diff"
+            )
+            self.assertIsNone(picked)
+            self.assertFalse(meta["all_verified"])
+
+            # 2) Missing public simulation pass record -> refuse under minimal_diff.
+            tied_ranked = {
+                "candidates": [
+                    {"candidate_id": "wave", "rank": 1, "conservative_score": -0.5},
+                    {"candidate_id": "rtl", "rank": 2, "conservative_score": -0.5},
+                ]
+            }
+            no_pub = {
+                "wave": _verified_verdict("wave", public_sim_passed=None),
+                "rtl": _verified_verdict("rtl", public_sim_passed=True),
+            }
+            picked_np, _, meta_np = resolve_tie(tied_ranked, no_pub, root, tie_policy="minimal_diff")
+            self.assertIsNone(picked_np)
+            self.assertFalse(meta_np["all_verified"])
+
+            # 3) Contradictory public simulation fields -> MUST refuse fail-closed.
+            contradict_a = {
+                "wave": {**_verified_verdict("wave", public_sim_passed=True), "public": {"status": "FAIL"}},
+                "rtl": _verified_verdict("rtl", public_sim_passed=True),
+            }
+            picked_ca, _, meta_ca = resolve_tie(tied_ranked, contradict_a, root, tie_policy="minimal_diff")
+            self.assertIsNone(picked_ca)
+            self.assertFalse(meta_ca["all_verified"])
+
+            contradict_b = {
+                "wave": {**_verified_verdict("wave", public_sim_passed=False), "public": {"status": "PASS"}},
+                "rtl": _verified_verdict("rtl", public_sim_passed=True),
+            }
+            picked_cb, _, meta_cb = resolve_tie(tied_ranked, contradict_b, root, tie_policy="minimal_diff")
+            self.assertIsNone(picked_cb)
+            self.assertFalse(meta_cb["all_verified"])
+
+            # 4) Only public={"status": "PASS"} (consistent, no boolean flag) -> accepted.
+            public_dict_only = {
+                "wave": {**_verified_verdict("wave", public_sim_passed=None), "public": {"status": "PASS"}},
+                "rtl": {**_verified_verdict("rtl", public_sim_passed=None), "public": {"status": "PASS"}},
+            }
+            picked_pd, _, meta_pd = resolve_tie(tied_ranked, public_dict_only, root, tie_policy="minimal_diff")
+            self.assertEqual(picked_pd, "rtl")
+            self.assertTrue(meta_pd["all_verified"])
+
+            # 5) Path traversal candidate_id escaping source root -> refuse.
+            outside = root.parent / "escaped_patch.patch"
+            escape_ranked = {
+                "candidates": [
+                    {"candidate_id": "../escape", "rank": 1, "conservative_score": -0.5},
+                    {"candidate_id": "rtl", "rank": 2, "conservative_score": -0.5},
+                ]
+            }
+            escape_verdicts = {
+                "../escape": _verified_verdict("../escape", public_sim_passed=True),
+                "rtl": _verified_verdict("rtl", public_sim_passed=True),
+            }
+            picked_esc, _, meta_esc = resolve_tie(
+                escape_ranked, escape_verdicts, root, tie_policy="minimal_diff"
+            )
+            self.assertIsNone(picked_esc)
+            self.assertFalse(meta_esc["all_verified"])
+            self.assertFalse(outside.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
