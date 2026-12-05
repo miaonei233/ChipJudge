@@ -1,0 +1,238 @@
+# ==============================================================================
+# File          : chipjudge/chain_schema.py
+# Author        : miaonei (喵内)
+# Version       : 0.1.0
+# Last Modified : 2026-12-04
+# License       : MIT (SPDX-License-Identifier: MIT)
+# Copyright     : Copyright (c) 2026 miaonei (喵内)
+# Description   : Fail-closed schema validation for v2 structured causal evidence chains.
+# Change Log    :
+#   - 0.1.0 (2026-12-04) [miaonei (喵内)]: Initial v2 Phase 1 causal chain schema.
+# ==============================================================================
+
+"""Strong-typed, fail-closed validator for v2 structured causal evidence chains.
+
+A protocol-agnostic causal chain expresses any chip failure in five stages:
+1. ``trigger``       -- parameters / initial input conditions activating the path;
+2. ``faulty_driver`` -- active RTL file, line range, and driven signal;
+3. ``hops``          -- 0..K directed signal propagation edges (combinational / sequential);
+4. ``violation``     -- observed port/log/waveform value vs expected specification;
+5. ``fix_anchor``    -- optional target signals/source cut by a repair patch.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import PurePosixPath
+import re
+from typing import Any
+
+
+EDGE_KINDS: frozenset[str] = frozenset({"combinational", "sequential"})
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z_0-9$]*")
+_SIGNAL_RE = re.compile(
+    r"[A-Za-z_][A-Za-z_0-9$]*(?:\[\d+(?::\d+)?\])?(?:\.[A-Za-z_][A-Za-z_0-9$]*(?:\[\d+(?::\d+)?\])?)*"
+)
+_VALUE_STR_RE = re.compile(r"(?:\d+'[bBoOdDhH][0-9a-fA-FxXzZ_]+|0[xX][0-9a-fA-F_]+|[bB][01xXzZ_]+|[01xXzZ]+)")
+_MAX_SIGNAL_VALUE = (1 << 128) - 1
+
+
+def _validate_signal_name(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not _SIGNAL_RE.fullmatch(value):
+        raise ValueError(f"{field} must be a valid RTL signal identifier, got {value!r}")
+    return value
+
+
+def _validate_identifier(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not _IDENT_RE.fullmatch(value):
+        raise ValueError(f"{field} must be a valid identifier, got {value!r}")
+    return value
+
+
+def _validate_rel_source(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a non-empty relative POSIX path")
+    rel = PurePosixPath(value)
+    if rel.is_absolute() or not rel.parts or ".." in rel.parts or "\\" in value or ":" in value:
+        raise ValueError(f"{field} contains an unsafe source path: {value!r}")
+    return rel.as_posix()
+
+
+def _validate_signal_value(value: Any, field: str) -> int | str:
+    if type(value) is int:
+        if not 0 <= value <= _MAX_SIGNAL_VALUE:
+            raise ValueError(f"{field} integer out of 128-bit range: {value!r}")
+        return value
+    if isinstance(value, str) and _VALUE_STR_RE.fullmatch(value.strip()):
+        return value.strip()
+    raise ValueError(f"{field} must be a bounded nonnegative int or Verilog value string, got {value!r}")
+
+
+def _validate_time_ns(value: Any, field: str) -> int | float:
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{field} must be a finite nonnegative number, got {value!r}")
+    return value
+
+
+def _validate_evidence_refs(raw: Any, field: str, evidence_count: int | None) -> list[int]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(type(i) is int and i >= 1 for i in raw):
+        raise ValueError(f"{field} must be a list of positive integer evidence indices")
+    if evidence_count is not None and any(i > evidence_count for i in raw):
+        raise ValueError(f"{field} contains out-of-range evidence index (max {evidence_count})")
+    return list(dict.fromkeys(raw))
+
+
+def _validate_trigger(raw: Any, evidence_count: int | None) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("causal_chain.trigger must be a JSON object")
+    parameters = raw.get("parameters", {})
+    if not isinstance(parameters, dict) or any(
+        not isinstance(k, str) or not _IDENT_RE.fullmatch(k) or type(v) not in (int, str, bool)
+        for k, v in parameters.items()
+    ):
+        raise ValueError("causal_chain.trigger.parameters must map identifiers to int/str/bool")
+
+    raw_conds = raw.get("conditions", [])
+    if not isinstance(raw_conds, list):
+        raise ValueError("causal_chain.trigger.conditions must be a list")
+    conditions: list[dict[str, Any]] = []
+    for idx, cond in enumerate(raw_conds):
+        if not isinstance(cond, dict):
+            raise ValueError(f"trigger.conditions[{idx}] must be an object")
+        entry: dict[str, Any] = {
+            "signal": _validate_signal_name(cond.get("signal"), f"trigger.conditions[{idx}].signal"),
+            "value": _validate_signal_value(cond.get("value"), f"trigger.conditions[{idx}].value"),
+        }
+        if "time_ns" in cond and cond["time_ns"] is not None:
+            entry["time_ns"] = _validate_time_ns(cond["time_ns"], f"trigger.conditions[{idx}].time_ns")
+        if "module" in cond and cond["module"] is not None:
+            entry["module"] = _validate_identifier(cond["module"], f"trigger.conditions[{idx}].module")
+        conditions.append(entry)
+
+    return {
+        "parameters": dict(parameters),
+        "conditions": conditions,
+        "evidence_refs": _validate_evidence_refs(
+            raw.get("evidence_refs"), "trigger.evidence_refs", evidence_count
+        ),
+    }
+
+
+def _validate_faulty_driver(raw: Any, evidence_count: int | None) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("causal_chain.faulty_driver must be a JSON object")
+    source = _validate_rel_source(raw.get("source"), "faulty_driver.source")
+    line_start = raw.get("line_start")
+    line_end = raw.get("line_end", line_start)
+    if type(line_start) is not int or type(line_end) is not int or not 1 <= line_start <= line_end:
+        raise ValueError("faulty_driver requires valid positive integer line_start <= line_end")
+    driven_signal = _validate_signal_name(raw.get("driven_signal"), "faulty_driver.driven_signal")
+    result: dict[str, Any] = {
+        "source": source,
+        "line_start": line_start,
+        "line_end": line_end,
+        "driven_signal": driven_signal,
+        "evidence_refs": _validate_evidence_refs(
+            raw.get("evidence_refs"), "faulty_driver.evidence_refs", evidence_count
+        ),
+    }
+    if "module" in raw and raw["module"] is not None:
+        result["module"] = _validate_identifier(raw["module"], "faulty_driver.module")
+    return result
+
+
+def _validate_hop(raw: Any, index: int, evidence_count: int | None) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"causal_chain.hops[{index}] must be a JSON object")
+    edge_kind = raw.get("edge_kind")
+    if edge_kind not in EDGE_KINDS:
+        raise ValueError(
+            f"causal_chain.hops[{index}].edge_kind must be one of {sorted(EDGE_KINDS)}, got {edge_kind!r}"
+        )
+    hop: dict[str, Any] = {
+        "from_signal": _validate_signal_name(raw.get("from_signal"), f"hops[{index}].from_signal"),
+        "to_signal": _validate_signal_name(raw.get("to_signal"), f"hops[{index}].to_signal"),
+        "edge_kind": edge_kind,
+        "evidence_refs": _validate_evidence_refs(
+            raw.get("evidence_refs"), f"hops[{index}].evidence_refs", evidence_count
+        ),
+    }
+    if "from_module" in raw and raw["from_module"] is not None:
+        hop["from_module"] = _validate_identifier(raw["from_module"], f"hops[{index}].from_module")
+    if "to_module" in raw and raw["to_module"] is not None:
+        hop["to_module"] = _validate_identifier(raw["to_module"], f"hops[{index}].to_module")
+    if "from_time_ns" in raw and raw["from_time_ns"] is not None:
+        hop["from_time_ns"] = _validate_time_ns(raw["from_time_ns"], f"hops[{index}].from_time_ns")
+    if "to_time_ns" in raw and raw["to_time_ns"] is not None:
+        hop["to_time_ns"] = _validate_time_ns(raw["to_time_ns"], f"hops[{index}].to_time_ns")
+    if "from_value" in raw and raw["from_value"] is not None:
+        hop["from_value"] = _validate_signal_value(raw["from_value"], f"hops[{index}].from_value")
+    if "to_value" in raw and raw["to_value"] is not None:
+        hop["to_value"] = _validate_signal_value(raw["to_value"], f"hops[{index}].to_value")
+    return hop
+
+
+def _validate_violation(raw: Any, evidence_count: int | None) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("causal_chain.violation must be a JSON object")
+    actual = _validate_signal_value(raw.get("actual"), "violation.actual")
+    expected = _validate_signal_value(raw.get("expected"), "violation.expected")
+    if actual == expected:
+        raise ValueError("causal_chain.violation actual and expected values cannot be identical")
+    violation: dict[str, Any] = {
+        "signal": _validate_signal_name(raw.get("signal"), "violation.signal"),
+        "actual": actual,
+        "expected": expected,
+        "evidence_refs": _validate_evidence_refs(
+            raw.get("evidence_refs"), "violation.evidence_refs", evidence_count
+        ),
+    }
+    if "module" in raw and raw["module"] is not None:
+        violation["module"] = _validate_identifier(raw["module"], "violation.module")
+    if "time_ns" in raw and raw["time_ns"] is not None:
+        violation["time_ns"] = _validate_time_ns(raw["time_ns"], "violation.time_ns")
+    if "spec_clause" in raw and raw["spec_clause"] is not None:
+        if not isinstance(raw["spec_clause"], str) or not raw["spec_clause"].strip():
+            raise ValueError("violation.spec_clause must be a non-empty string")
+        violation["spec_clause"] = raw["spec_clause"].strip()
+    return violation
+
+
+def _validate_fix_anchor(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("causal_chain.fix_anchor must be a JSON object")
+    anchor: dict[str, Any] = {}
+    if "source" in raw and raw["source"] is not None:
+        anchor["source"] = _validate_rel_source(raw["source"], "fix_anchor.source")
+    if "target_signals" in raw and raw["target_signals"] is not None:
+        sigs = raw["target_signals"]
+        if not isinstance(sigs, list) or not sigs:
+            raise ValueError("fix_anchor.target_signals must be a non-empty list")
+        anchor["target_signals"] = [
+            _validate_signal_name(s, f"fix_anchor.target_signals[{i}]") for i, s in enumerate(sigs)
+        ]
+    return anchor
+
+
+def validate_causal_chain(raw: Any, *, evidence_count: int | None = None) -> dict[str, Any]:
+    """Validate and normalize a v2 ``causal_chain`` object fail-closed."""
+    if not isinstance(raw, dict):
+        raise ValueError("causal_chain must be a JSON object")
+    if "faulty_driver" not in raw or "violation" not in raw:
+        raise ValueError("causal_chain requires at least faulty_driver and violation")
+
+    raw_hops = raw.get("hops", [])
+    if not isinstance(raw_hops, list):
+        raise ValueError("causal_chain.hops must be a list")
+
+    normalized: dict[str, Any] = {
+        "trigger": _validate_trigger(raw.get("trigger", {}), evidence_count),
+        "faulty_driver": _validate_faulty_driver(raw["faulty_driver"], evidence_count),
+        "hops": [_validate_hop(item, i, evidence_count) for i, item in enumerate(raw_hops)],
+        "violation": _validate_violation(raw["violation"], evidence_count),
+    }
+    if "fix_anchor" in raw and raw["fix_anchor"] is not None:
+        normalized["fix_anchor"] = _validate_fix_anchor(raw["fix_anchor"])
+    return normalized

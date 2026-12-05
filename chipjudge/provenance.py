@@ -480,7 +480,10 @@ def review_literal(
     if type(start) is not int or type(end) is not int or not 1 <= start <= end <= len(lines):
         raise ValueError(f"Line range {start}-{end} out of bounds for {source!r}")
     observed = lines[start - 1 : end]
-    matched = expected.splitlines() == observed
+    if item["kind"] == "rtl":
+        matched = [line.strip() for line in expected.splitlines()] == [line.strip() for line in observed]
+    else:
+        matched = expected.splitlines() == observed
     return expected, "SUPPORTED" if matched else "CONTRADICTED", f"{source}:{start}-{end}\n" + "\n".join(observed)
 
 
@@ -628,6 +631,27 @@ def summarize_findings(findings: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+_MAX_SIGNAL_VALUE = (1 << 128) - 1
+
+
+def _is_valid_signal_int(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= _MAX_SIGNAL_VALUE
+
+
+def _signal_condition(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict) or raw.keys() != {"signal", "inputs", "value"}:
+        return None
+    signal, inputs, value = raw["signal"], raw["inputs"], raw["value"]
+    if not isinstance(signal, str) or not IDENTIFIER_RE.fullmatch(signal) or not isinstance(inputs, dict) or not inputs:
+        return None
+    if any(not isinstance(name, str) or not IDENTIFIER_RE.fullmatch(name) or not _is_valid_signal_int(val)
+           for name, val in inputs.items()):
+        return None
+    if not _is_valid_signal_int(value):
+        return None
+    return {"signal": signal, "inputs": dict(inputs), "value": value}
+
+
 def summarize_claims(claims: Any, findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Propagate evidence statuses onto structured claims (fail-closed precedence)."""
     result: list[dict[str, Any]] = []
@@ -656,6 +680,8 @@ def summarize_claims(claims: Any, findings: list[dict[str, Any]]) -> list[dict[s
                 "semantic_status": "UNRESOLVED",
             }
         )
+        if "mechanism" in claim:
+            result[-1]["mechanism"] = _signal_condition(claim["mechanism"])
     return result
 
 
@@ -689,15 +715,38 @@ def evaluate_bundle(root: str | Path) -> dict[str, Any]:
             evaluate_item(resolved, manifest, provenance, ref_id, item)
             for ref_id, item in enumerate(answer["evidence"], 1)
         ]
-        return {
+        rtl_assets = sorted(
+            name for name in manifest["public_input_sha256"]
+            if isinstance(name, str) and name.endswith((".v", ".sv"))
+            and name not in ("answer.json", "manifest.json")
+        )
+        ref_wave = manifest.get("reference_waveform")
+        if ref_wave is not None:
+            if not isinstance(ref_wave, str) or ref_wave not in manifest["public_input_sha256"]:
+                raise ValueError(f"reference_waveform must be a registered manifest asset: {ref_wave!r}")
+        waveform_assets = sorted(
+            name for name in manifest["public_input_sha256"]
+            if isinstance(name, str) and name.lower().endswith((".vcd", ".fst"))
+            and name != ref_wave
+        )
+        profile_out: dict[str, Any] = {
             "run_id": manifest["run_id"],
             "run_valid": True,
+            "root_cause": answer["root_cause"],
             "manifest_errors": [],
             "provenance": provenance,
             "evidence_findings": findings,
             "claims": summarize_claims(answer.get("claims", []), findings),
             "summary": summarize_findings(findings),
+            "bundle_root": str(resolved),
+            "rtl_assets": rtl_assets,
+            "waveform_assets": waveform_assets,
         }
+        if ref_wave is not None:
+            profile_out["reference_waveform"] = ref_wave
+        if "causal_chain" in answer:
+            profile_out["causal_chain"] = answer["causal_chain"]
+        return profile_out
     except ITEM_ERRORS as error:
         run_id = manifest.get("run_id") if isinstance(manifest, dict) else None
         return {

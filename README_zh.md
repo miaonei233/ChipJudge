@@ -1,15 +1,130 @@
 # ChipJudge
 
-**面向芯片 RTL 调试智能体的默认失败关闭（Fail-Closed）证据核验、Bradley–Terry 保守排榜与防作弊补丁判分框架（`v0.1.0`）。**
+**ChipJudge v2 是一个可插拔的芯片 RTL 确定性校验与候选排序 CLI 工具（Verification & Evidence Judge）。**
+
+它可以作为 HWE-Bench、CirFix 或芯片团队内部回归集之上的确定性阅卷与因果证据链审计层。评测方沿用已有题库，通过可移植的 `task.json` 接入 RTL、波形和回归用例。
 
 [![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-informational.svg)](pyproject.toml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 [English](README.md) | **简体中文**
 
 ---
+
+## 五分钟快速上手（离线演示）
+
+准备 Python 3.10+ 和 `PATH` 上的 Git，安装带 AST 前端的 ChipJudge，即可在仓库根目录一键跑通离线演示（无需联网、大模型或仿真器）：
+
+```bash
+python -m pip install -e ".[ast]"
+python -B -X utf8 examples/demo_05_v2_cli_audit.py --output-dir demo-reports
+```
+
+脚本会在临时目录构造极简同步电路、合成故障/参考 VCD 波形和合法补丁，依次对三份答卷裁决并排位：正确答卷得 `L3_CAUSALLY_PROVEN`（退出码 `0`）、晚拍采样答卷触发 `SYMPTOM_AS_CAUSE` 得 `L0_REJECTED`（退出码 `2`）、仅观察答卷得 `L1_OBSERVATION_ONLY`（退出码 `3`），`rank` 选出 `correct`（退出码 `0`）。随后直接打开 `demo-reports/ranking.html` 或 `audit_*.html`（同步生成 Markdown 版本）即可查看报告。
+
+## v2 命令行用法
+
+以下命令面向**自备的** `task.json`、`answer.json` 与 `fix.patch`（运行 `rank` 前，通过第二次 `audit --out-json` 生成 `candidate-b.json`）：
+
+```bash
+python -m chipjudge verify-rca --task task.json --answer answer.json
+python -m chipjudge judge-patch --task task.json --patch fix.patch --guard-only
+python -m chipjudge audit --task task.json --answer answer.json --patch fix.patch --out-json candidate-a.json --report-md audit.md --report-html audit.html
+python -m chipjudge rank --inputs candidate-a.json candidate-b.json --report-md ranking.md --report-html ranking.html
+```
+
+| 子命令 | 校验范围与说明 |
+| :--- | :--- |
+| `verify-rca` | 使用 `pyslang` AST 校验 RTL 驱动锥因果路径，并用 `.vcd` 或 `.fst` 波形逐跳回放；提供参考波形时可反证首次物理分歧之后的倒果为因声明（`SYMPTOM_AS_CAUSE`）。 |
+| `judge-patch` | 检查补丁修改范围、RTL 语法与断言完整性。`--guard-only` 仅跑静态守卫（安装 `pyslang` 时为 AST+文本双重检查，未安装时回退到文本检查）。跑完整仿真回归需在 `task.json` 中配置 `case_dir`、`spec` 与 `hidden_dir`（或命令行传入 `--case`/`--spec`/`--hidden`）并指定 `--simulator verilator` 或 `icarus`；`--work-out` 必须传入尚未存在的新目录路径（拒绝覆盖已有目录）。 |
+| `audit` | 联合裁决根因与补丁，输出 `L0_REJECTED` / `L1_OBSERVATION_ONLY` / `L2_CHAIN_VERIFIED` / `L3_CAUSALLY_PROVEN`。晋级 `L3_CAUSALLY_PROVEN` 需同时通过 AST 结构+补丁对齐以及至少一项动态实证（波形回放或真实仿真回归；既无波形又只跑 `--guard-only` 最高止步 `L2_CHAIN_VERIFIED`）。查看报告时请一并核对波形回放与补丁回归字段。 |
+| `rank` | 在 Layer 2 硬淘汰 `L0_REJECTED` 候选，对剩余答卷去重并按 `L3 > L2 > L1` 保守排位。将每份候选的 `audit --out-json` 文件传给 `--inputs`。 |
+
+前三条命令均支持 `--task task.json`（相对路径以 `task.json` 所在目录为基准）。原生压缩 `.fst` 回放需按目标平台单独安装 `pylibfst`。
+
+| 退出码 | 含义 |
+| :---: | :--- |
+| `0` | 通过，或 `rank` 选出领先候选。 |
+| `2` | 拒判或反证成立、`rank` 未选出领先候选，或命令行参数语法错误（`argparse` 默认返回 `2`）。 |
+| `3` | 输入/契约无效、`--work-out` 目标目录已存在，或证据不足（`L1_OBSERVATION_ONLY`）。 |
+| `4` | 缺少可选后端（`pyslang` / `pylibfst`）、外部仿真工具异常或超时。 |
+
+## v2 已验证结果
+
+- **72/72 单元测试通过**（仓内自包含 AST、VCD/FST 波形、CLI、报告器与文件头合规检查）。
+- **4 个此前未见的开源仓库通过零样本迁移验收**：`picorv32`、`wbuart32`、`ibex` 通用修复后复测 24/24，冻结留出仓库 `verilog-axi` 通过 8/8；**72 份真实上游补丁 0 误杀**。
+- **4 道真实硅片 RTL 缺陷 × 3 类独立 AI 选手，共 12 份实测答卷**（OpenTitan、CVA6、Caliptra HMAC、Caliptra Mbox）：仅跑公开仿真时 **12/12 全绿、零区分度**；ChipJudge v2 清晰拉开三档（其中强模型有一份在首轮收到脱敏 `SYMPTOM_AS_CAUSE` 反馈后修正）：
+
+| AI 选手策略 | 公开仿真通过 | `L3_CAUSALLY_PROVEN` |
+| :--- | :---: | :---: |
+| 强模型 + 波形 | 4/4 | **4/4** |
+| 快模型 + 波形 | 4/4 | **2/4** |
+| 快模型 + 仅日志、无波形 | 4/4 | **0/4** |
+
+---
+
+## 单结果判分与复跑
+
+`chipjudge.judge_single()` 接受一个补丁、一份结构化根因报告（RCA），或两者一起提交。结果分别列出工具是否跑完、补丁行为是否通过已执行检查、根因是否有证据，以及补丁与归因的关系。只核查报告时无需 EDA 工具。
+
+评测方可以在 `spec["parameter_width_checks"]` 中定义可信的参数配置与信号最小位宽。指定 `precheck_only=True` 后，入口应用补丁，并用 Yosys 展开 RTL 检查这些属性。`PASS_CHECKED_PROPERTY` 表示指定属性成立。已知位宽偏小返回 `PARAMETER_WIDTH_REFUTED`，目标信号缺失判为证据不足。完整判分可以据明确反例提前拒绝，其他候选继续完成回归检查。
+
+```json
+{
+  "parameter_width_checks": [
+    {"parameters": {"LENGTH": 8}, "min_bits": {"genblk1.out_fifo_wr_ptr_reg": 7}}
+  ]
+}
+```
+
+### 安装和单测
+
+在仓库根目录执行。建议使用干净的 Python 虚拟环境。需要 Python 3.10+ 和 Git。
+
+```text
+python -m pip install .
+python -B -X utf8 -m unittest discover -s tests -p "test_*.py"
+```
+
+### 跑真实仿真演示
+
+默认使用 PATH 上的 Icarus Verilog（`iverilog`、`vvp`）和 Yosys。
+
+```text
+python -B -X utf8 examples/demo_04_single_result.py
+```
+
+也可以使用 **Verilator + YoWASP Yosys**，这条路线不用 `vvp`。先确认 PATH 上有 Verilator、GNU Make 和可用的 C++ 编译工具。在 Windows 上，使用能运行这些工具的环境，例如已配置的 MSYS2 UCRT64。
+
+```text
+python -m pip install "yowasp-yosys==0.71.0.0.post1285"
+python -B -X utf8 examples/demo_04_single_result.py --simulator verilator --yosys-command yowasp-yosys
+```
+
+如果使用解包的 OSS CAD Suite，通过 `--tool-root` 指定目录。也可以给 `--yosys-command` 传入可执行文件的绝对路径及参数，并将这组选项放在命令末尾。已验证的组合为 Python 3.12、Verilator 5.055 开发版、GCC 14.2 和 YoWASP Yosys 0.71。
+
+在 Windows 上，如果 `yowasp-yosys.exe` 启动失败，可以用 MSYS2 UCRT64 的 Python 运行已安装的 YoWASP。先用带 pip 的 Python 将 YoWASP 安装到单独目录，再调整以下路径。示例使用 PowerShell。
+
+```powershell
+$suite = 'C:\tools\oss-cad-suite'
+$msys = 'C:\msys64'
+$edaPython = 'C:\tools\chipjudge-eda-python'
+python -m pip install --target $edaPython "yowasp-yosys==0.71.0.0.post1285"
+$env:PATH = "$msys\usr\bin;$msys\ucrt64\bin;$env:PATH"
+$env:PYTHONPATH = $edaPython
+$ucrtPython = "$msys\ucrt64\bin\python.exe"
+& $ucrtPython -B -X utf8 examples/demo_04_single_result.py --simulator verilator --tool-root $suite --yosys-command $ucrtPython -B -c 'import yowasp_yosys; yowasp_yosys._run_yosys_argv()'
+```
+
+演示会先复现背压故障，再用同一个补丁检查两份预先准备的报告。命令应退出成功，并打印两行 JSON。
+
+| 场景 | 补丁结果 | RCA 结果 |
+| --- | --- | --- |
+| `supported` | `PASS_EXECUTED_CHECKS` | `SUPPORTED` |
+| `insufficient` | `PASS_EXECUTED_CHECKS` | `INSUFFICIENT_EVIDENCE` |
+
+第二行里真实日志的 `reference_status` 仍可为 `SUPPORTED`。这只说明引用准确，而该日志不足以支持报告写出的根因。根因核验规则来自这个演示任务。接入新任务时，由评测方提供可信的公开证据和适用的根因检查。若无法核验推导，判为证据不足。涉及 X/Z 的用例需单独确认 Verilator 是否适用。
 
 ## 为什么需要 ChipJudge？
 
@@ -21,7 +136,7 @@
 - **弱上游测试台漏放与综合回归退化（Weak Tests & Synthesis Regression）：** 半成品补丁勉强过了公开冒烟测试，却在边界条件下失效，或在综合阶段悄悄引入意外锁存器（Latch）与位宽截断告警。
 - **工业 Overlay 作用域混乱（Overlay Scope Confusion）：** 在存在 `local` 本地覆盖 `central` 中央仓的分层芯片回归环境中，Agent 引用了被遮蔽的旧文件或失效的 `` `ifdef `` 条件编译分支。
 
-**ChipJudge** 是一个零第三方 Python 依赖的轻量级验证与排榜核心库，在每一道门控上坚持 **Fail-Closed（默认拒绝/安全兜底）** 原则。
+**ChipJudge** 提供轻量的 Python 验证与排序核心，在每一道门控上遵循 **Fail-Closed（默认拒绝）** 原则。
 
 ---
 
@@ -89,9 +204,9 @@ ChipJudge 的核心机制在一项冻结的历史评测研究中通过了 8 个�
 
 ---
 
-## 5 分钟快速上手（Quickstart）
+## 安装和其他示例
 
-ChipJudge 仅依赖 **Python 3.10+ 标准库**（零第三方 Python 运行时依赖；跑单测和离线 Demo 无需任何大模型 API Key）。使用 `apply_patch()`、Demo 3 与补丁守卫单测需要 `PATH` 上有 **`git`**（溯源核验、保守排序器、Demo 1 与 Demo 2 仅需 Python 即可运行）。
+基础包需要 **Python 3.10+**，未声明第三方依赖。使用 `apply_patch()`、Demo 3 与补丁守卫单测需要 `PATH` 上有 **`git`**。溯源核验、保守排序器、Demo 1 与 Demo 2 只需要 Python。
 
 ### 1. 克隆与本地可编辑安装
 
@@ -103,13 +218,13 @@ pip install -e .
 
 *（也可以不安装，直接在仓库根目录运行全部单测与离线 Demo。）*
 
-### 2. 运行全量自动化单元测试（28 项）
+### 2. 运行全量自动化单元测试
 
 ```bash
 python -B -X utf8 -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-### 3. 一键跑完 3 个本地离线 Demo（总计 < 5 秒）
+### 3. 运行早期离线演示
 
 #### Demo 1：击穿同源伪共识（`examples/demo_01_false_consensus.py`）
 
@@ -217,8 +332,8 @@ chipjudge/
 ## 路线图（Roadmap）
 
 - [x] **v0.1.0：** Layer 0/1 Overlay 溯源与 `` `ifdef `` 宏栈核验、内容指纹并查集去重、对称 AB/BA 贝叶斯 Bradley–Terry 保守排序器、事务隔离 6 门控防作弊补丁守卫（字符串与跨行注释感知词法器、`$clog2` 可综合白名单、新鲜轨迹强校验、多文件异常回滚）与 `abstain` / `minimal_diff` 平局策略。
-- [ ] **v0.2：** 面向大 SoC 零全编只读方案的轻量快评模式，以及 Verilator / Slang AST 前端与轻量 Yosys 形式等价检查（CEC）适配。
-- [ ] **v0.3：** 原生 FST 波形读取与可插拔 SVA 断言/覆盖率判分适配器。
+- [ ] **v0.2：** 扩展 AST 前端适配与跨文件宏覆盖范围，优化大规模 SoC 的轻量校验，探索轻量 Yosys 形式等价检查（CEC）。
+- [ ] **v0.3：** 可插拔 SVA 断言/覆盖率判分适配器。
 - [ ] **v0.4：** 容器化隔离评测模板（Docker / OCI），支持可复现的盲测多智能体 RTL 评测流水线。
 
 ---

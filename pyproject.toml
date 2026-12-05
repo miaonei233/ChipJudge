@@ -42,9 +42,15 @@ Repository = "https://github.com/miaonei233/ChipJudge"
 Issues = "https://github.com/miaonei233/ChipJudge/issues"
 
 [project.optional-dependencies]
+ast = [
+    "pyslang",
+]
 dev = [
     "pytest>=7.4",
 ]
+
+[project.scripts]
+chipjudge = "chipjudge.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["chipjudge*"]

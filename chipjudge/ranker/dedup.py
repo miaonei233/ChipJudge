@@ -23,6 +23,59 @@ SOURCE_KIND_MAP: dict[str, str] = {
     "macro_state": "macro",
 }
 
+EVIDENCE_LEVEL_ORDER: dict[str | None, int] = {
+    None: 0,
+    "UNSPECIFIED": 0,
+    "L0_REJECTED": 0,
+    "L1_OBSERVATION_ONLY": 1,
+    "L2_CHAIN_VERIFIED": 2,
+    "L3_CAUSALLY_PROVEN": 3,
+}
+
+
+def v2_chain_metrics(candidate: dict[str, Any]) -> dict[str, Any]:
+    """Extract deterministic v2 Engine 1/2/3 causal-chain metrics from a candidate."""
+    sv = candidate.get("single_verdict")
+    profile = candidate.get("profile") or {}
+    rca = (sv.get("verdicts") or {}).get("rca", {}) if isinstance(sv, dict) else {}
+    patch = (sv.get("verdicts") or {}).get("patch", {}) if isinstance(sv, dict) else {}
+    cons = (sv.get("verdicts") or {}).get("rca_patch_consistency", {}) if isinstance(sv, dict) else {}
+
+    struct = rca.get("chain_structure") or profile.get("chain_structure") or {}
+    temp = rca.get("chain_temporal") or profile.get("chain_temporal") or {}
+
+    level = sv.get("evidence_level") if isinstance(sv, dict) else profile.get("evidence_level")
+    if level not in EVIDENCE_LEVEL_ORDER:
+        level = None
+
+    contradicted = (
+        level == "L0_REJECTED"
+        or rca.get("status") == "CONTRADICTED"
+        or patch.get("status") == "FAIL"
+        or cons.get("status") == "CONFLICT"
+        or struct.get("status") == "CONTRADICTED"
+        or temp.get("status") == "CONTRADICTED"
+    )
+    dynamic_verified = bool(
+        rca.get("dynamic_verified") is True or temp.get("status") == "SUPPORTED"
+    )
+    signal_aligned = (
+        cons.get("status") == "CONSISTENT"
+        and cons.get("reason") in {"PATCH_AND_RCA_SIGNAL_ALIGNED", "PATCH_AND_RCA_FANIN_ALIGNED"}
+    )
+    verified_hops = int(struct.get("verified_hop_count", 0) or 0) if struct.get("status") == "SUPPORTED" else 0
+    cross_module = int(struct.get("cross_module_hops", 0) or 0) if struct.get("status") == "SUPPORTED" else 0
+
+    return {
+        "evidence_level": level,
+        "evidence_level_rank": EVIDENCE_LEVEL_ORDER[level],
+        "chain_contradicted": contradicted,
+        "dynamic_waveform_verified": dynamic_verified,
+        "signal_aligned": signal_aligned,
+        "verified_hop_count": verified_hops,
+        "cross_module_hops": cross_module,
+    }
+
 
 def core_claims(candidate: dict[str, Any]) -> list[dict[str, Any]]:
     """Return all claims marked as ``root_cause`` or explicitly listed in ``core_claim_ids``."""
@@ -39,6 +92,8 @@ def gate(candidate: dict[str, Any]) -> str:
     profile = candidate["profile"]
     if profile.get("run_valid") is not True:
         return "INVALID_RUN"
+    if v2_chain_metrics(candidate)["chain_contradicted"]:
+        return "REFUTED"
     claims = profile["claims"]
     core = core_claims(candidate)
     if set(candidate.get("core_claim_ids", ())) - {claim["claim_id"] for claim in claims}:
@@ -141,8 +196,12 @@ def cluster(
         profile = candidate["profile"]
         facts = supported_claims(candidate)
         causal = (claim for claim in facts if claim.get("claim_type") == "causal_link")
+        v2 = v2_chain_metrics(candidate)
         return (
             profile["summary"]["has_hard_contradiction"],
+            -v2["evidence_level_rank"],
+            -int(v2["dynamic_waveform_verified"]),
+            -v2["verified_hop_count"],
             -len(claim_signatures(candidate, facts)),
             -(profile["summary"]["evidence_precision"] or 0),
             -len(claim_signatures(candidate, causal)),

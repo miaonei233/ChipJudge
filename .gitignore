@@ -13,11 +13,15 @@ venv/
 *.vvp
 *.vcd
 *.fst
+!tests/fixtures/*.fst
 *.log
 .env
 trace.csv
 observed.csv
 core.dmp
 dump.bin
+/demo-reports/
+/chipjudge-demo-reports/
+.coverage*
 .DS_Store
 Thumbs.db

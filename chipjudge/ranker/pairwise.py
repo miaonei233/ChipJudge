@@ -50,6 +50,7 @@ def card(group: dict[str, Any]) -> str:
     badges = Counter(claim["status"] for claim in claims)
     core = core_claims_helper(candidate)
     facts = supported_claims_helper(candidate)
+    v2 = v2_chain_metrics_helper(candidate)
     body = {
         "mechanism": compact(candidate.get("mechanism", ""), 120),
         "badges": {key: badges[key] for key in ("SUPPORTED", "CONTRADICTED", "UNRESOLVED", "SCOPE_MISMATCH")},
@@ -61,6 +62,11 @@ def card(group: dict[str, Any]) -> str:
         "causal_supported": len(
             claim_signatures_helper(candidate, (c for c in facts if c.get("claim_type") == "causal_link"))
         ),
+        "evidence_level": v2["evidence_level"] or "UNSPECIFIED",
+        "causal_verified_hops": v2["verified_hop_count"],
+        "cross_module_hops": v2["cross_module_hops"],
+        "dynamic_waveform_verified": v2["dynamic_waveform_verified"],
+        "signal_aligned": v2["signal_aligned"],
         "independent_group_count": len(group["evidence_groups"]),
         "independent_kinds": sorted(
             {kind for source in group["evidence_groups"] for kind in source["kinds"]}
@@ -82,10 +88,12 @@ def card(group: dict[str, Any]) -> str:
 
 
 from .dedup import (  # noqa: E402
+    EVIDENCE_LEVEL_ORDER as EVIDENCE_LEVEL_ORDER_HELPER,
     claim_signatures as claim_signatures_helper,
     core_claims as core_claims_helper,
     evidence_for as evidence_for_helper,
     supported_claims as supported_claims_helper,
+    v2_chain_metrics as v2_chain_metrics_helper,
 )
 
 
@@ -103,7 +111,13 @@ def rubric_judge(left: str, right: str) -> dict[str, str]:
                 c["core_supported"],
                 c["verified_claim_groups"],
             ),
-            c["causal_supported"],
+            (
+                EVIDENCE_LEVEL_ORDER_HELPER.get(c.get("evidence_level"), 0),
+                int(bool(c.get("dynamic_waveform_verified"))),
+                int(bool(c.get("signal_aligned"))),
+                int(c.get("causal_verified_hops", 0)),
+                c["causal_supported"],
+            ),
             c["independent_group_count"],
             FIX_ORDER[c["fix_suitability"]],
         )

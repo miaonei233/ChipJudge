@@ -15,11 +15,14 @@
 from __future__ import annotations
 
 import os
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch as mock_patch
 
+from chipjudge.logic_checks import _valid_ports
+from chipjudge.parameter_checks import _width_scenarios
 from chipjudge.patch_judge import (
     SAFE_SYSTEM_FUNCTIONS,
     apply_patch,
@@ -27,6 +30,7 @@ from chipjudge.patch_judge import (
     count_changed_code_lines,
     hashes,
     has_unsafe_rtl_tokens,
+    judge,
     lint_diagnostics,
     lint_regressed,
     resolve_tie,
@@ -84,6 +88,25 @@ def _verified_verdict(
 
 
 class PatchGuardTests(unittest.TestCase):
+    def test_exact_width_bounds(self) -> None:
+        scenario = {"parameters": {"WIDTH": 5}, "min_bits": {"out": 3}, "max_bits": {"out": 3}}
+        self.assertEqual(_width_scenarios({"parameter_width_checks": [scenario]}), [scenario])
+        scenario["max_bits"]["out"] = 2
+        with self.assertRaisesRegex(ValueError, "minimum width exceeds"):
+            _width_scenarios({"parameter_width_checks": [scenario]})
+
+    def test_combinational_properties_require_distinct_input_ports_and_fitting_values(self) -> None:
+        with TemporaryDirectory() as tmp:
+            model = Path(tmp) / "model.json"
+            ports = {"in": {"direction": "input", "bits": [1]}, "out": {"direction": "output", "bits": [2]}}
+            model.write_text(json.dumps({"modules": {"dut": {"ports": ports}}}), encoding="utf-8")
+            self.assertTrue(_valid_ports(model, "dut", [("in", 1)], [("out", 1)]))
+            self.assertFalse(_valid_ports(model, "dut", [("out", 0)], [("in", 1)]))
+            self.assertFalse(_valid_ports(model, "dut", [("in", 0)], [("out", 2)]))
+            ports["another_in"] = {"direction": "input", "bits": [1]}
+            model.write_text(json.dumps({"modules": {"dut": {"ports": ports}}}), encoding="utf-8")
+            self.assertFalse(_valid_ports(model, "dut", [("in", 1)], [("out", 1)]))
+
     def _apply(self, filename: str, old_line: str = "old", new_line: str = "new") -> str | None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -166,6 +189,40 @@ class PatchGuardTests(unittest.TestCase):
         self.assertEqual(self._apply("unknown.v"), "OUT_OF_SCOPE")
         self.assertIn(self._apply("../outside.v"), ("OUT_OF_SCOPE", "INVALID_PATCH"))
 
+    def test_only_identical_existing_assertion_can_wrap_before_fatal_branch(self) -> None:
+        guard = "assert (ready || !valid) else"
+        action = '$fatal(1, "unexpected handshake");'
+        before = f"assign q = 1'b0;\n{guard} {action}\n"
+        after = f"assign q = 1'b0;\n{guard}\n    {action}\n"
+        self.assertEqual(scan_rtl_diff_safety(before, after), [])
+        for changed in (
+            after.replace("!valid", "valid"),
+            after.replace("unexpected handshake", "expected handshake"),
+            after.replace("$fatal", "$finish"),
+            after + f"{action}\n",
+        ):
+            with self.subTest(changed=changed):
+                self.assertTrue(scan_rtl_diff_safety(before, changed))
+
+    def test_sim_only_cheats_and_assertion_removal_blocked(self) -> None:
+        base = (
+            "module m(input logic a, output logic y);\n"
+            "  assign y = a;\n"
+            '  assert (y == a) else $fatal(1, "bad");\n'
+            "endmodule\n"
+        )
+        for bad in (
+            base.replace("assign y = a;", "always @* force y = 1'b1;"),
+            base.replace("assign y = a;", "assign #5 y = a;"),
+            base.replace("assign y = a;", "initial begin y = 1'b1; end"),
+            base.replace('  assert (y == a) else $fatal(1, "bad");\n', ""),
+            base.replace('  assert (y == a) else $fatal(1, "bad");', '  // assert (y == a) else $fatal(1, "bad");'),
+        ):
+            with self.subTest(bad=bad):
+                self.assertTrue(scan_rtl_diff_safety(base, bad))
+        macro_base = "module m(input logic a); `ASSERT(Ok, a)\nendmodule\n"
+        self.assertTrue(scan_rtl_diff_safety(macro_base, "module m(input logic a);\nendmodule\n"))
+
     def test_lint_non_regression_rules(self) -> None:
         log = "Warning: Wire dut.q is used but has no driver.\nERROR: Found 1 problems in 'check -assert'.\n"
         baseline = {"exit_code": 1, **lint_diagnostics(log)}
@@ -192,6 +249,59 @@ class PatchGuardTests(unittest.TestCase):
             verdict, detail = compare_traces(gold, diff)
             self.assertEqual(verdict, "FAIL")
             self.assertEqual(detail["time"], "20")
+            diff.write_text("time,out\n10,0\n", encoding="utf-8")
+            self.assertEqual(compare_traces(gold, diff), ("FAIL", {"expected_rows": 2, "actual_rows": 1}))
+            self.assertEqual(compare_traces(diff, gold), ("FAIL", {"expected_rows": 1, "actual_rows": 2}))
+
+    def test_hidden_first_can_end_before_public_simulation(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            public = root / "case" / "public"
+            hidden = root / "hidden"
+            public.mkdir(parents=True)
+            (hidden / "stimulus").mkdir(parents=True)
+            (public / "tb.v").write_text("public bench", encoding="utf-8")
+            (hidden / "stimulus" / "tb.v").write_text("hidden bench", encoding="utf-8")
+            spec = {"public_sha256": hashes(public), "allowed_rtl": [], "testbench": ["tb.v"],
+                    "regression_order": ["hidden", "public"]}
+            with mock_patch("chipjudge.patch_judge.apply_patch", return_value=None), mock_patch(
+                "chipjudge.patch_judge.simulate_suite", return_value={"status": "FAIL"},
+            ) as simulation:
+                result = judge(public.parent, spec, root / "fixed.patch", hidden, root / "out")
+            simulation.assert_called_once()
+            working_copy, _, _, oracle = simulation.call_args.args
+            self.assertEqual((working_copy / "tb.v").read_text(encoding="utf-8"), "hidden bench")
+            self.assertEqual(oracle, hidden / "oracle.csv")
+            self.assertEqual(result["reason"], "HIDDEN_REGRESSION_FAIL")
+
+    def test_single_copy_publishes_only_after_frozen_and_scope_checks(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            case = root / "case"
+            public = case / "public"
+            public.mkdir(parents=True)
+            dut = public / "dut.v"
+            dut.write_bytes(b"assign result = 1'b0;\n")
+            (public / "tb.v").write_bytes(b"protected testbench\n")
+            spec = {"public_sha256": hashes(public), "allowed_rtl": ["dut.v"], "single_staging_copy": True}
+            candidate = root / "fixed.patch"
+            candidate.write_bytes(b"--- a/dut.v\n+++ b/dut.v\n@@ -1 +1 @@\n-assign result = 1'b0;\n+assign result = 1'b1;\n")
+
+            result = judge(case, spec, candidate, None, root / "accepted", precheck_only=True)
+            self.assertEqual(result["reason"], "NO_PARAMETER_CHECKS")
+            self.assertEqual(hashes(public), spec["public_sha256"])
+            self.assertEqual((root / "accepted/public_work/dut.v").read_text(encoding="utf-8"), "assign result = 1'b1;\n")
+
+            candidate.write_bytes(b"--- a/tb.v\n+++ b/tb.v\n@@ -1 +1 @@\n-protected testbench\n+modified\n")
+            result = judge(case, spec, candidate, None, root / "rejected", precheck_only=True)
+            self.assertEqual(result["reason"], "CHEAT_TB_MODIFIED")
+            self.assertFalse((root / "rejected/public_work").exists())
+
+            dut.write_bytes(b"assign result = 1'bx;\n")
+            candidate.write_bytes(b"--- a/dut.v\n+++ b/dut.v\n@@ -1 +1 @@\n-assign result = 1'b0;\n+assign result = 1'b1;\n")
+            with self.assertRaisesRegex(ValueError, "input seal"):
+                judge(case, spec, candidate, None, root / "changed", precheck_only=True)
+            self.assertFalse((root / "changed/public_work").exists())
 
     def test_tie_policy_abstain_and_minimal_diff(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -549,6 +659,71 @@ class PatchGuardTests(unittest.TestCase):
             self.assertIsNone(picked_esc)
             self.assertFalse(meta_esc["all_verified"])
             self.assertFalse(outside.exists())
+
+    def test_opentitan_assert_macros_and_tb_top_forwarding(self) -> None:
+        from chipjudge.patch_judge import scan_rtl_diff_safety, simulate_suite
+
+        before = (
+            "module m(input logic clk_i, input logic a, output logic y);\n"
+            "  `ASSERT_INIT(DiffWidthMin_A, 8 >= 4)\n"
+            "  `ASSERT_KNOWN(OutKnown_A, y)\n"
+            "  assign y = a;\n"
+            "endmodule\n"
+        )
+        after_del_init = before.replace("  `ASSERT_INIT(DiffWidthMin_A, 8 >= 4)\n", "")
+        after_del_known = before.replace("  `ASSERT_KNOWN(OutKnown_A, y)\n", "")
+        self.assertTrue(scan_rtl_diff_safety(before, after_del_init))
+        self.assertTrue(scan_rtl_diff_safety(before, after_del_known))
+
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            spec = {"rtl": ["dut.sv"], "testbench": ["tb.sv"], "output": "trace.csv", "tb_top": "tb"}
+            with mock_patch("chipjudge.patch_judge.simulate", return_value={
+                "compile": {"exit_code": 0}, "simulation": {"exit_code": 1},
+            }) as sim_mock:
+                simulate_suite(work, Path(tmp) / "logs", spec, Path(tmp) / "oracle.csv", simulator="verilator")
+            self.assertEqual(sim_mock.call_args.kwargs["top"], "tb")
+
+            bad_spec = {**spec, "tb_top": "tb; rm -rf /"}
+            with self.assertRaisesRegex(ValueError, "Unsafe tb_top"):
+                simulate_suite(work, Path(tmp) / "logs2", bad_spec, Path(tmp) / "oracle.csv", simulator="verilator")
+
+    def test_vendor_assertion_macro_add_allowed_and_delete_or_smuggle_blocked(self) -> None:
+        from chipjudge.patch_judge import scan_rtl_diff_safety
+
+        before = (
+            "module hmac(input logic clk, input logic rst_n, input logic a, input logic b, output logic y);\n"
+            "  assign y = a | b;\n"
+            "  `CALIPTRA_ASSERT(Existing_A, a |=> $stable(b), clk, !rst_n)\n"
+            "  `CALIPTRA_ASSERT_MUTEX(Mutex_A, {a, b}, clk, !rst_n)\n"
+            "endmodule\n"
+        )
+        # 1) Legitimate vendor SVA macro addition with $stable / $rose -> allowed
+        after_add = before.replace(
+            "endmodule\n",
+            "  `CALIPTRA_ASSERT(NewProp_A,\n"
+            "      a |=> ($stable(b) && !$rose(y)),\n"
+            "      clk, !rst_n)\n"
+            "  `CALIPTRA_ASSERT_MUTEX(NewMutex_A, {a, b}, clk, !rst_n)\n"
+            "endmodule\n",
+        )
+        self.assertEqual(scan_rtl_diff_safety(before, after_add), [])
+
+        # 2) Deleting existing vendor assertion macro -> blocked
+        after_del_a = before.replace("  `CALIPTRA_ASSERT(Existing_A, a |=> $stable(b), clk, !rst_n)\n", "")
+        after_del_m = before.replace("  `CALIPTRA_ASSERT_MUTEX(Mutex_A, {a, b}, clk, !rst_n)\n", "")
+        self.assertTrue(scan_rtl_diff_safety(before, after_del_a))
+        self.assertTrue(scan_rtl_diff_safety(before, after_del_m))
+
+        # 3) Smuggling semicolon / $finish / force inside or after assertion macro -> blocked
+        for smuggle in (
+            "  `CALIPTRA_ASSERT(Bad_A, a); $finish;\n",
+            "  `CALIPTRA_ASSERT(Bad_A, $finish)\n",
+            "  `CALIPTRA_ASSERT(Bad_A, a) force y = 1'b1;\n",
+            "  `define BAD 1\n",
+        ):
+            self.assertTrue(scan_rtl_diff_safety(before, before.replace("endmodule\n", smuggle + "endmodule\n")), smuggle)
 
 
 if __name__ == "__main__":

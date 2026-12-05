@@ -17,7 +17,7 @@ from __future__ import annotations
 from math import isclose, sqrt
 from typing import Any, Iterable
 
-from .dedup import cluster, core_claims, evidence_for, supported_claims
+from .dedup import cluster, core_claims, evidence_for, supported_claims, v2_chain_metrics
 from .pairwise import FIX_ORDER, PairwiseJudge, round_robin, rubric_judge
 from .rating import rate
 from .synthesizer import synthesize
@@ -101,20 +101,25 @@ def rank_candidates(
     duplicates: list[dict[str, Any]] = []
     for position, group in enumerate(groups, 1):
         rep = group["representative"]["candidate_id"]
+        v2_rep = v2_chain_metrics(group["representative"])
         members = sorted(c["candidate_id"] for c in group["members"])
         group_count = len(group["evidence_groups"])
-        ranked_rows.append(
-            {
-                "candidate_id": rep,
-                "rank": position,
-                "duplicate_of": None,
-                "admission": "ADMITTED",
-                "cluster_members": members,
-                **ratings[rep],
-                "independent_group_count": group_count,
-                "evidence_groups": group["evidence_groups"],
-            }
-        )
+        row_entry: dict[str, Any] = {
+            "candidate_id": rep,
+            "rank": position,
+            "duplicate_of": None,
+            "admission": "ADMITTED",
+            "cluster_members": members,
+            **ratings[rep],
+            "independent_group_count": group_count,
+            "evidence_groups": group["evidence_groups"],
+        }
+        if v2_rep["evidence_level"] is not None:
+            row_entry["evidence_level"] = v2_rep["evidence_level"]
+            row_entry["dynamic_waveform_verified"] = v2_rep["dynamic_waveform_verified"]
+            row_entry["causal_verified_hops"] = v2_rep["verified_hop_count"]
+            row_entry["signal_aligned"] = v2_rep["signal_aligned"]
+        ranked_rows.append(row_entry)
         duplicates.extend(
             {
                 "candidate_id": member,
@@ -147,7 +152,9 @@ def rank_candidates(
     if ranked_rows:
         top = ranked_rows[0]
         representative = by_id[top["candidate_id"]]
+        v2_top = v2_chain_metrics(representative)
         core = core_claims(representative) or supported_claims(representative)
+        v2_verified_core = v2_top["evidence_level"] in ("L2_CHAIN_VERIFIED", "L3_CAUSALLY_PROVEN")
         tied = len(ranked_rows) > 1 and isclose(
             top["conservative_score"],
             ranked_rows[1]["conservative_score"],
@@ -155,8 +162,10 @@ def rank_candidates(
         )
         if tied:
             reason = "TOP_SCORE_TIE"
-        elif not core or not all(
-            c["status"] == "SUPPORTED" and evidence_for(representative, c) for c in core
+        elif not v2_verified_core and (
+            not core or not all(
+                c["status"] == "SUPPORTED" and evidence_for(representative, c) for c in core
+            )
         ):
             reason = "LEADER_WITHOUT_VERIFIED_CORE"
         else:
@@ -171,12 +180,16 @@ def rank_candidates(
 
     confidence = "UNRESOLVED"
     if leader is not None and top is not None and representative is not None:
+        v2_leader = v2_chain_metrics(representative)
         decisive_gap = len(ranked_rows) == 1 or (
             top["conservative_score"] > ranked_rows[1]["score"] + sqrt(ranked_rows[1]["score_var"])
         )
         if top["uncertainty_penalty"] > 0 or not decisive_gap:
             confidence = "LOW"
         elif (
+            v2_leader["evidence_level"] == "L3_CAUSALLY_PROVEN"
+            and top["score_var"] <= 1.0
+        ) or (
             core_claims(representative)
             and all(c.get("semantic_status") == "SUPPORTED" for c in core)
             and top["independent_group_count"] >= 2

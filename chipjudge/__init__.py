@@ -12,6 +12,30 @@
 
 """ChipJudge: Fail-closed evidence verification, conservative ranking, and anti-cheat RTL judging."""
 
+from .chain_schema import EDGE_KINDS, validate_causal_chain
+from .chain_structure import (
+    SignalDependencyGraph,
+    analyze_rtl_ast_safety,
+    build_signal_graph,
+    extract_patch_modified_signals,
+    has_pyslang,
+    scan_rtl_ast_safety,
+    verify_causal_chain_structure,
+    verify_driver_ownership,
+    verify_hop,
+    verify_patch_signal_alignment,
+)
+from .chain_temporal import (
+    FstWaveformBackend,
+    SplitTimeIndexedBackend,
+    VcdWaveformBackend,
+    WaveformBackend,
+    first_divergence_ns,
+    has_pylibfst,
+    open_waveform,
+    values_match,
+    verify_causal_chain_temporal,
+)
 from .patch_judge import (
     SAFE_SYSTEM_FUNCTIONS,
     TIE_POLICIES,
@@ -29,39 +53,74 @@ from .patch_judge import (
     scan_rtl_diff_safety,
     strip_verilog_comments,
 )
+from .cli import EXIT_INVALID, EXIT_PASS, EXIT_REJECT, EXIT_TOOL_ERROR, load_task_config, main as cli_main
 from .provenance import evaluate_bundle, evidence_fingerprint, read_provenance, verilog_symbol_guards
 from .ranker import rank_candidates, rate, report_markdown, round_robin
+from .reporter import render_audit_html, render_audit_markdown, render_rank_html, render_rank_markdown
 from .sim_runner import simulate, tool_paths
+from .single import judge_single
 
 __version__ = "0.1.0"
 __author__ = "miaonei (喵内)"
 
 __all__ = [
+    "EDGE_KINDS",
+    "EXIT_INVALID",
+    "EXIT_PASS",
+    "EXIT_REJECT",
+    "EXIT_TOOL_ERROR",
+    "FstWaveformBackend",
     "SAFE_SYSTEM_FUNCTIONS",
+    "SignalDependencyGraph",
+    "SplitTimeIndexedBackend",
     "TIE_POLICIES",
+    "VcdWaveformBackend",
+    "WaveformBackend",
     "__author__",
     "__version__",
+    "analyze_rtl_ast_safety",
     "apply_patch",
+    "build_signal_graph",
+    "cli_main",
     "compare_traces",
     "count_changed_code_lines",
     "evaluate_bundle",
     "evidence_fingerprint",
+    "extract_patch_modified_signals",
+    "first_divergence_ns",
+    "has_pylibfst",
+    "has_pyslang",
     "has_unsafe_rtl_tokens",
     "hashes",
     "judge",
+    "judge_single",
     "lint",
     "lint_diagnostics",
     "lint_regressed",
+    "load_task_config",
+    "open_waveform",
     "rank_candidates",
     "rate",
     "read_provenance",
+    "render_audit_html",
+    "render_audit_markdown",
+    "render_rank_html",
+    "render_rank_markdown",
     "report_markdown",
     "resolve_tie",
     "round_robin",
     "scan_patch_safety",
+    "scan_rtl_ast_safety",
     "scan_rtl_diff_safety",
     "simulate",
     "strip_verilog_comments",
     "tool_paths",
+    "validate_causal_chain",
+    "values_match",
+    "verify_causal_chain_structure",
+    "verify_causal_chain_temporal",
+    "verify_driver_ownership",
+    "verify_hop",
+    "verify_patch_signal_alignment",
     "verilog_symbol_guards",
 ]

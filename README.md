@@ -1,13 +1,66 @@
 # ChipJudge
 
-**Fail-Closed Evidence Verification, Bradley–Terry Conservative Ranking, and Anti-Cheat RTL Patch Judging for Hardware Debugging Agents (`v0.1.0`).**
+**ChipJudge v2 is a pluggable CLI for deterministic RTL verification and candidate ranking (Verification & Evidence Judge).**
+
+Use ChipJudge as the grading and causal-evidence audit layer on top of HWE-Bench, CirFix, or your team's internal RTL regression suite. Keep your existing task corpus and point ChipJudge at its RTL, waveforms, and regression fixtures through a portable `task.json`.
 
 [![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-informational.svg)](pyproject.toml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **English** | [简体中文](README_zh.md)
+
+---
+
+## Quickstart (Five-Minute Offline Demo)
+
+With Python 3.10+ and Git on `PATH`, install ChipJudge with its AST frontend and run the offline demo from the repository root (no LLM or RTL simulator required):
+
+```bash
+python -m pip install -e ".[ast]"
+python -B -X utf8 examples/demo_05_v2_cli_audit.py --output-dir demo-reports
+```
+
+The demo creates a small clocked circuit, synthetic faulty and reference VCD traces, and a valid patch in a temporary directory. Its three audits produce `L3_CAUSALLY_PROVEN` (exit `0`), `L0_REJECTED` for a late timestamp (exit `2`), and `L1_OBSERVATION_ONLY` (exit `3`). `rank` selects `correct` (exit `0`). Open `demo-reports/ranking.html` for the comparison or `audit_*.html` for individual decisions (Markdown versions are generated alongside).
+
+## v2 CLI
+
+The commands below illustrate running ChipJudge against **your own** `task.json`, `answer.json`, and `fix.patch` (generate `candidate-b.json` via a second `audit --out-json` call before running `rank`):
+
+```bash
+python -m chipjudge verify-rca --task task.json --answer answer.json
+python -m chipjudge judge-patch --task task.json --patch fix.patch --guard-only
+python -m chipjudge audit --task task.json --answer answer.json --patch fix.patch --out-json candidate-a.json --report-md audit.md --report-html audit.html
+python -m chipjudge rank --inputs candidate-a.json candidate-b.json --report-md ranking.md --report-html ranking.html
+```
+
+| Command | What it checks |
+| :--- | :--- |
+| `verify-rca` | Uses the `pyslang` AST to verify each hop in the RTL driver cone and replays the chain against `.vcd` or `.fst` waveform samples. An optional reference trace exposes claims made after the first physical divergence (`SYMPTOM_AS_CAUSE`). |
+| `judge-patch` | Checks patch scope, RTL syntax, and assertion integrity. `--guard-only` runs static checks (using `pyslang` AST + text guards when `pyslang` is installed, or text guards alone when `pyslang` is absent). For full simulation regression, configure `case_dir`, `spec`, and `hidden_dir` in `task.json` (or pass `--case`, `--spec`, `--hidden`) with `--simulator verilator` or `--simulator icarus`; `--work-out` requires a new, non-existing directory path. |
+| `audit` | Combines RCA and patch checks into a joint verdict (`L0_REJECTED`, `L1_OBSERVATION_ONLY`, `L2_CHAIN_VERIFIED`, `L3_CAUSALLY_PROVEN`). Reaching `L3_CAUSALLY_PROVEN` requires verified AST structure + patch alignment plus at least one dynamic proof (waveform replay or executed simulation; static-only `--guard-only` without a waveform caps at `L2_CHAIN_VERIFIED`). Always inspect the waveform and patch execution fields in the exported Markdown/HTML report to see which dynamic checks ran. |
+| `rank` | Eliminates refuted (`L0_REJECTED`) candidates at Layer 2, deduplicates submissions, and ranks the remaining candidates conservatively (`L3 > L2 > L1`). Pass one `audit --out-json` file per submission to `--inputs`. |
+
+`--task task.json` shares RTL paths, allowed patch targets, waveform paths, and optional regression settings (relative paths resolve from `task.json`'s directory). Native compressed `.fst` waveform playback additionally requires `pylibfst` (install separately where platform wheels are available).
+
+| Exit code | Meaning |
+| :---: | :--- |
+| `0` | Passed, or `rank` selected a leader. |
+| `2` | Rejected/refuted verdict, `rank` found no leader, or CLI argument parse error (`argparse`). |
+| `3` | Invalid input/schema, existing `--work-out` path, or insufficient evidence (`L1_OBSERVATION_ONLY`). |
+| `4` | Missing optional backend (`pyslang`/`pylibfst`), external simulator error, or timeout. |
+
+## Verified v2 results
+
+- **72/72 unit tests passed** (including self-contained AST, VCD/FST waveform, CLI, reporter, and file-header suites).
+- **Four previously unseen open-source repositories** passed zero-shot transfer evaluation: `picorv32`, `wbuart32`, and `ibex` (24/24 after general AST fixes) plus frozen holdout `verilog-axi` (8/8), with **0 false rejections across 72 real upstream patches**.
+- **Four real silicon RTL bugs × three independent AI configurations** yielded **12 measured submissions** across OpenTitan, CVA6, Caliptra HMAC, and Caliptra Mbox. Public simulation alone passed **12/12** (zero discrimination); ChipJudge v2 separated them cleanly (including one strong-model round-2 self-correction after sanitized `SYMPTOM_AS_CAUSE` feedback):
+
+| AI configuration | Public simulation pass | `L3_CAUSALLY_PROVEN` |
+| :--- | :---: | :---: |
+| Strong model with waveforms | 4/4 | **4/4** |
+| Fast model with waveforms | 4/4 | **2/4** |
+| Fast model with logs only | 4/4 | **0/4** |
 
 ---
 
@@ -21,7 +74,7 @@ Evaluating LLM agents on RTL debugging and hardware repair fails silently under 
 - **Weak Upstream Tests & Synthesis Regression:** A patch passes minimal public smoke tests while breaking corner cases or introducing inferred latches / width-truncation warnings in synthesis.
 - **Overlay Scope Confusion:** In layered `local` / `central` RTL workspaces, an agent cites a shadowed file or stale `` `ifdef `` macro from the wrong layer.
 
-**ChipJudge** provides a lightweight, zero-dependency Python verification and ranking core designed to **fail closed** at every gate.
+**ChipJudge** provides a lightweight Python verification and ranking core designed to **fail closed** at every gate.
 
 ---
 
@@ -89,9 +142,9 @@ To guard against single-run artifacts or evaluator bias, the CP6 benchmark—bui
 
 ---
 
-## 5-Minute Quickstart
+## Installation and additional examples
 
-ChipJudge uses **Python 3.10+ standard library only** (zero third-party Python runtime dependencies; no LLM API keys required for tests or demos). **`git` on `PATH`** is required for `apply_patch()`, Demo 3, and patch-guard tests (provenance checks, the conservative ranker, Demo 1, and Demo 2 require only Python).
+The base package requires **Python 3.10+** and declares no third-party dependencies. **`git` on `PATH`** is required for `apply_patch()`, Demo 3, and patch-guard tests. Provenance checks, the conservative ranker, Demo 1, and Demo 2 require only Python.
 
 ### 1. Clone & Install (Editable)
 
@@ -103,13 +156,33 @@ pip install -e .
 
 *(You can also run all tests and demos directly from the repository root without installing.)*
 
+### Judge a single submission
+
+`chipjudge.judge_single()` accepts a patch, a structured root-cause report, or both. It returns separate decisions for tool execution, patch behavior, and report evidence. To reproduce the public simulation demo from a fresh clone, install the package and run the demo from the repository root.
+
+```bash
+python -m pip install .
+python -B -X utf8 examples/demo_04_single_result.py
+```
+
+The default run needs Git, Icarus Verilog, and Yosys. To run without `vvp`, put Verilator, GNU Make, and a compatible C++ compiler on PATH and use the following commands.
+
+```bash
+python -m pip install "yowasp-yosys==0.71.0.0.post1285"
+python -B -X utf8 examples/demo_04_single_result.py --simulator verilator --yosys-command yowasp-yosys
+```
+
+The two JSON lines should both show patch verdict `PASS_EXECUTED_CHECKS`. The first report should be `SUPPORTED`, and the second should be `INSUFFICIENT_EVIDENCE` even though its log citation checks out. The demo checks one specific fault mechanism using prepared reports. Confirm simulator suitability separately for tasks that depend on X/Z semantics.
+
+See the [Windows fallback commands](README_zh.md#跑真实仿真演示) if the YoWASP launcher cannot start or you use an unpacked OSS CAD Suite.
+
 ### 2. Run the Automated Test Suite
 
 ```bash
 python -B -X utf8 -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-### 3. Run All 3 Offline Demos (< 5 seconds total)
+### 3. Run the original offline demos
 
 #### Demo 1: Defeating False Consensus (`examples/demo_01_false_consensus.py`)
 
@@ -195,8 +268,9 @@ Allowlisted synthesizable $ functions: ['$bits', '$clog2', '$high', '$left', '$l
 chipjudge/
 ├── __init__.py          # Top-level public API
 ├── provenance.py        # Layer 0 overlay provenance + Layer 1 evidence & `ifdef stack verifier
-├── sim_runner.py        # Portable Icarus Verilog (iverilog/vvp) & Yosys subprocess runner
+├── sim_runner.py        # Icarus and Verilator subprocess runner
 ├── patch_judge.py       # 6-gate anti-cheat patch guard, trace/lint check, and tie-policy resolver
+├── single.py            # Independent patch and report verdicts for a single submission
 └── ranker/
     ├── __init__.py
     ├── dedup.py         # Admission gating, non-transitive repair clustering, content-fingerprint union-find
@@ -217,8 +291,8 @@ Provenance checks, conservative ranking, and unit tests run with **zero EDA tool
 ## Roadmap
 
 - [x] **v0.1.0:** Layer 0/1 overlay provenance & `` `ifdef `` macro stack verification, content-fingerprint union-find deduplication, symmetric AB/BA Bradley–Terry conservative ranker, transactional 6-gate anti-cheat patch guard (multi-line comment-aware lexer, `$clog2` allowlist, fresh-trace enforcement), and `abstain` / `minimal_diff` tie policies.
-- [ ] **v0.2:** Verilator & Slang AST frontend adapters for SystemVerilog structural linting and multi-file macro expansion beyond single-file `` `ifdef `` stacks.
-- [ ] **v0.3:** FST waveform native reader & pluggable assertion/SVA coverage oracle adapters.
+- [ ] **v0.2:** Additional AST frontend adapters and broader multi-file SystemVerilog macro coverage.
+- [ ] **v0.3:** Pluggable assertion/SVA coverage oracle adapters.
 - [ ] **v0.4:** Containerized sandbox runner templates (Docker / OCI) for reproducible blind multi-agent RTL benchmark harnesses.
 
 ---

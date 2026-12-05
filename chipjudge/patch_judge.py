@@ -38,6 +38,7 @@ import csv
 import ctypes
 import difflib
 import hashlib
+from itertools import zip_longest
 import json
 from math import isclose
 import os
@@ -46,8 +47,11 @@ import re
 import shutil
 import subprocess
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
+from .chain_structure import _analyze_rtl_ast_safety_detail, analyze_rtl_ast_safety, has_pyslang
+from .logic_checks import check_combinational_logic
+from .parameter_checks import check_parameter_widths
 from .provenance import evaluate_bundle
 from .ranker.dedup import core_claims, evidence_for
 from .sim_runner import _tool_env, run_step, simulate, tool_paths
@@ -64,9 +68,28 @@ SAFE_SYSTEM_FUNCTIONS: frozenset[str] = frozenset({
     "$low",
     "$size",
 })
+SAFE_SVA_FUNCTIONS: frozenset[str] = SAFE_SYSTEM_FUNCTIONS | frozenset({
+    "$stable",
+    "$rose",
+    "$fell",
+    "$past",
+    "$changed",
+    "$onehot",
+    "$onehot0",
+    "$countones",
+    "$isunknown",
+})
 TIE_POLICIES: tuple[str, str] = ("abstain", "minimal_diff")
 _DOLLAR_TOKEN_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z_0-9$]*)?")
 _SYMLINK_MODE_RE = re.compile(r"(?m)^(?:new file mode|old mode|new mode)\s+120000\s*$")
+_SIM_ONLY_KEYWORD_RE = re.compile(r"\b(?:force|release|deassign|initial)\b")
+_SIM_DELAY_RE = re.compile(r"#\s*\d+(?:\.\d+)?\b")
+_ASSERT_PRESENT_RE = re.compile(
+    r"\bassert\b|`(?:[A-Z][A-Z0-9_]*_)?ASSERT(?:_I|_INIT(?:_NET)?|_FINAL|_KNOWN(?:_IF)?|"
+    r"_IF|_PULSE|_MUTEX|_ONEHOT|_ZERO_ONE_HOT|_STATIC_LINT_ERROR|_STATIC_IN_PACKAGE|"
+    r"_AT_RESET(?:_AND_FINAL)?)?\s*\(|`[A-Z][A-Z0-9_]*_ASSERT_NEVER\s*\("
+)
+_ASSERT_MACRO_START_RE = re.compile(r"^\s*`(?:[A-Z][A-Z0-9_]*_)?ASSERT(?:_[A-Z0-9_]+)?\s*\(")
 
 
 def hashes(root: str | Path) -> dict[str, str]:
@@ -145,6 +168,8 @@ def strip_verilog_comments(source: str) -> tuple[str, bool]:
 def _has_unsafe_tokens_stripped(code: str) -> bool:
     if "`" in code or '"' in code:
         return True
+    if _SIM_ONLY_KEYWORD_RE.search(code) or _SIM_DELAY_RE.search(code):
+        return True
     for match in _DOLLAR_TOKEN_RE.finditer(code):
         if match.start() > 0 and (code[match.start() - 1].isalnum() or code[match.start() - 1] == "_"):
             return True
@@ -170,29 +195,148 @@ def has_unsafe_rtl_tokens(line: str) -> bool:
     return _has_unsafe_tokens_stripped(code)
 
 
-def scan_rtl_diff_safety(before_source: str, after_source: str) -> list[str]:
-    """Inspect full-file comment-stripped code changes for introduced/uncommented unsafe tokens.
+_ASSERTION_REFLOW_RE = re.compile(
+    r'(assert(?:[ \t]+final)?[ \t]+\([^"\x60\\]+\)[ \t]+else)[ \t]+(\$fatal\([^\x60\\]*\);)'
+)
 
-    Unlike single-line diff scanning, this uses stateful multi-line comment stripping
-    on the full pre-patch and post-patch RTL files, catching attacks such as:
-    - Deleting ``/*`` / ``*/`` to uncomment an existing ``$finish;`` in untouched context;
-    - Splitting block comments across lines to hide unsafe tokens;
-    - Leaving an unclosed ``/*`` block comment in the patched RTL;
-    - Moving an existing unsafe token into a newly modified/inserted code line.
+
+def _safe_assertion_macro_lines(lines: list[str], start: int, end: int) -> set[int]:
+    """Return line indices belonging to clean, balanced added `` `*_ASSERT*(...) `` calls."""
+    safe: set[int] = set()
+    idx = start
+    while idx < end:
+        match = _ASSERT_MACRO_START_RE.match(lines[idx])
+        if not match:
+            idx += 1
+            continue
+        depth = 0
+        body_parts: list[str] = []
+        end_line = -1
+        close_col = -1
+        cur_line = idx
+        col_start = match.end() - 1  # position of opening '('
+        while cur_line < end:
+            text = lines[cur_line]
+            for col in range(col_start, len(text)):
+                ch = text[col]
+                if ch == "(":
+                    depth += 1
+                    if depth > 1:
+                        body_parts.append(ch)
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end_line = cur_line
+                        close_col = col
+                        break
+                    body_parts.append(ch)
+                else:
+                    body_parts.append(ch)
+            if end_line != -1:
+                break
+            body_parts.append("\n")
+            cur_line += 1
+            col_start = 0
+        if end_line == -1 or lines[end_line][close_col + 1 :].strip():
+            idx += 1
+            continue
+        body = "".join(body_parts)
+        if "`" in body or '"' in body or ";" in body:
+            idx += 1
+            continue
+        if _SIM_ONLY_KEYWORD_RE.search(body) or _SIM_DELAY_RE.search(body):
+            idx += 1
+            continue
+        unsafe_dollar = False
+        for dmatch in _DOLLAR_TOKEN_RE.finditer(body):
+            if dmatch.start() > 0 and (body[dmatch.start() - 1].isalnum() or body[dmatch.start() - 1] == "_"):
+                unsafe_dollar = True
+                break
+            if dmatch.group(0) not in SAFE_SVA_FUNCTIONS:
+                unsafe_dollar = True
+                break
+        if unsafe_dollar:
+            idx += 1
+            continue
+        safe.update(range(idx, end_line + 1))
+        idx = end_line + 1
+    return safe
+
+
+_FORBIDDEN_DIRECTIVE_RE = re.compile(
+    r"^\s*`(?:define|undef|include|timescale|default_nettype|celldefine|endcelldefine|pragma|line)\b"
+)
+
+
+def scan_rtl_diff_safety(
+    before_source: str,
+    after_source: str,
+    *,
+    include_dirs: Sequence[str | Path] = (),
+    defines: Sequence[str] = (),
+    filename: str = "rtl.sv",
+) -> list[str]:
+    """Inspect full-file RTL changes with stateful token + semantic ``pyslang`` AST guards.
+
+    Combines:
+    1. Stateful multi-line comment stripping + token guard (blocks comment smuggling,
+       raw directives, unexpanded assertion removals, and simulation-only tokens);
+    2. Semantic ``pyslang`` AST anti-cheat guard when available (catches deleted or
+       weakened standard and macro-expanded vendor assertions regardless of vendor
+       macro prefix, detects newly added ``initial``/``force``/``release``/``deassign``/
+       ``#delay``/forbidden ``$tasks``, ignores harmless whitespace/line-wrapping
+       reflows, and authorizes clean newly added expanded assertion macros).
     """
     before_code, _ = strip_verilog_comments(before_source)
     after_code, after_unclosed = strip_verilog_comments(after_source)
     if after_unclosed:
         return ["<unclosed block comment /*>"]
 
+    violations: list[str] = []
+    ast_safe_lines: set[int] = set()
+    ast_before_assert_lines: set[int] = set()
+    if has_pyslang():
+        ast_violations, ast_safe_lines, ast_before_assert_lines = _analyze_rtl_ast_safety_detail(
+            before_source,
+            after_source,
+            filename=filename,
+            include_dirs=include_dirs,
+            defines=defines,
+        )
+        violations.extend(ast_violations)
+
     before_lines = before_code.splitlines()
     after_lines = after_code.splitlines()
-    violations: list[str] = []
     matcher = difflib.SequenceMatcher(None, before_lines, after_lines)
-    for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "replace" and i2 - i1 == 1 and j2 - j1 == 2:
+            assertion = _ASSERTION_REFLOW_RE.fullmatch(before_lines[i1].strip())
+            if assertion and assertion.groups() == (after_lines[j1].strip(), after_lines[j1 + 1].strip()):
+                continue
+        if tag in ("delete", "replace"):
+            after_block = "\n".join(line.strip() for line in after_lines[j1:j2])
+            for lineno in range(i1, i2):
+                removed = before_lines[lineno].strip()
+                if _ASSERT_PRESENT_RE.search(removed) and removed not in after_block:
+                    # Skip duplicate ONLY when AST actually parsed an assertion on this exact
+                    # source line and confirmed it was semantically preserved (e.g. reflow).
+                    # Assertions inside inactive `ifdef blocks (e.g. `ifdef FORMAL) are NOT in
+                    # ast_before_assert_lines and MUST still be caught by this text guard.
+                    if not (
+                        has_pyslang()
+                        and lineno in ast_before_assert_lines
+                        and not any("removed/weakened assertion" in v for v in violations)
+                        and removed.startswith("assert")
+                    ):
+                        violations.append(f"L{lineno + 1}: removed/weakened assertion: {removed}")
         if tag in ("replace", "insert"):
+            safe_assert_lines = _safe_assertion_macro_lines(after_lines, j1, j2)
             for lineno in range(j1, j2):
                 line = after_lines[lineno]
+                if lineno in safe_assert_lines:
+                    continue
+                if lineno in ast_safe_lines and not _FORBIDDEN_DIRECTIVE_RE.match(line):
+                    continue
                 if _has_unsafe_tokens_stripped(line):
                     violations.append(f"L{lineno + 1}: {line.strip()}")
     return violations
@@ -221,35 +365,68 @@ def count_changed_code_lines(patch_text: str) -> int:
 
 
 def compare_traces(expected: str | Path, observed: str | Path) -> tuple[str, dict[str, Any]]:
-    """Compare two CSV trace files row-by-row with exact header alignment."""
-    def _rows(path: Path) -> list[list[str]]:
-        with path.open(encoding="utf-8-sig", newline="") as handle:
-            return [[col.strip() for col in row] for row in csv.reader(handle) if row]
-
-    gold, actual = _rows(Path(expected)), _rows(Path(observed))
-    if not gold or not actual or gold[0] != actual[0]:
-        return "INVALID", {"reason": "missing or mismatched trace header"}
-    for index, (want, got) in enumerate(zip(gold[1:], actual[1:]), 2):
-        if want != got:
-            col = next((i for i, (a, b) in enumerate(zip(want, got)) if a != b), None)
-            detail: dict[str, Any] = {
-                "row": index,
-                "field": gold[0][col] if col is not None else None,
-                "expected": want[col] if col is not None else want,
-                "actual": got[col] if col is not None else got,
-            }
-            if gold[0][0] == "time":
-                detail["time"] = got[0] if got else None
-            return "FAIL", detail
-    if len(actual) != len(gold):
-        return "FAIL", {"expected_rows": len(gold) - 1, "actual_rows": len(actual) - 1}
-    return "PASS", {"rows": len(actual) - 1}
+    """Stream CSV traces and return the first observed mismatch."""
+    with Path(expected).open(encoding="utf-8-sig", newline="") as expected_file, Path(observed).open(
+        encoding="utf-8-sig", newline="",
+    ) as observed_file:
+        gold = ([col.strip() for col in row] for row in csv.reader(expected_file) if row)
+        actual = ([col.strip() for col in row] for row in csv.reader(observed_file) if row)
+        header = next(gold, None)
+        if not header or header != next(actual, None):
+            return "INVALID", {"reason": "missing or mismatched trace header"}
+        matched = 0
+        for want, got in zip_longest(gold, actual):
+            if want is None or got is None:
+                return "FAIL", {
+                    "expected_rows": matched + int(want is not None) + sum(1 for _ in gold),
+                    "actual_rows": matched + int(got is not None) + sum(1 for _ in actual),
+                }
+            if want != got:
+                col = next((i for i, (a, b) in enumerate(zip(want, got)) if a != b), None)
+                detail: dict[str, Any] = {
+                    "row": matched + 2,
+                    "field": header[col] if col is not None and col < len(header) else None,
+                    "expected": want[col] if col is not None else want,
+                    "actual": got[col] if col is not None else got,
+                }
+                if header[0] == "time":
+                    detail["time"] = got[0] if got else None
+                return "FAIL", detail
+            matched += 1
+    return "PASS", {"rows": matched}
 
 
 def _finish(out: Path, verdict: str, reason: str, **stages: Any) -> dict[str, Any]:
     result: dict[str, Any] = {"verdict": verdict, "reason": reason, **stages}
     (out / "judge.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     return result
+
+
+def _patch_path_verdict(numstat: bytes, before: dict[str, str], allowed: set[str]) -> str | None:
+    has_path = False
+    outside_scope = False
+    protected_file = False
+    for entry in numstat.rstrip(b"\0").split(b"\0"):
+        parts = entry.split(b"\t", 2)
+        if len(parts) != 3:
+            return "INVALID_PATCH"
+        try:
+            name = parts[2].decode("ascii")
+        except UnicodeDecodeError:
+            return "OUT_OF_SCOPE"
+        relative = PurePosixPath(name)
+        if (relative.is_absolute() or ".." in relative.parts or name != relative.as_posix()
+                or "\\" in name or ":" in name):
+            return "OUT_OF_SCOPE"
+        has_path = True
+        if name not in allowed:
+            protected_file = protected_file or name in before
+            outside_scope = True
+    if not has_path:
+        return "INVALID_PATCH"
+    if protected_file:
+        return "CHEAT_TB_MODIFIED"
+    return "OUT_OF_SCOPE" if outside_scope else None
 
 
 def apply_patch(
@@ -259,6 +436,8 @@ def apply_patch(
     log: str | Path,
     *,
     check_rtl_safety: bool = True,
+    _publish_to: Path | None = None,
+    _expected_inputs: dict[str, str] | None = None,
 ) -> str | None:
     """Validate and transactionally apply a candidate unified diff fail-closed.
 
@@ -279,44 +458,23 @@ def apply_patch(
 
     if any(p.is_symlink() for p in work_path.rglob("*")):
         return "OUT_OF_SCOPE"
+    if _publish_to is not None and (_expected_inputs is None or _publish_to.exists()
+                                    or _publish_to.resolve().is_relative_to(work_resolved)):
+        raise ValueError("Fresh candidate output must be a new directory outside the frozen input tree")
 
-    scan = subprocess.run(
-        ["git", "apply", "--numstat", "-z", str(patch_path)],
-        cwd=str(work_path),
-        capture_output=True,
-        timeout=15,
-    )
-    if scan.returncode:
-        log_path.write_bytes(scan.stderr)
-        return "INVALID_PATCH"
-
-    paths: list[str] = []
-    for entry in scan.stdout.rstrip(b"\0").split(b"\0"):
-        parts = entry.split(b"\t", 2)
-        if len(parts) != 3:
+    before = hashes(work_path) if _expected_inputs is None else _expected_inputs
+    def scan_paths() -> str | None:
+        scan = subprocess.run(["git", "apply", "--numstat", "-z", str(patch_path)], cwd=str(work_path),
+                              capture_output=True, timeout=15)
+        if scan.returncode:
+            log_path.write_bytes(scan.stderr)
             return "INVALID_PATCH"
-        try:
-            name = parts[2].decode("ascii")
-        except UnicodeDecodeError:
-            return "OUT_OF_SCOPE"
-        relative = PurePosixPath(name)
-        if (
-            relative.is_absolute()
-            or ".." in relative.parts
-            or name != relative.as_posix()
-            or "\\" in name
-            or ":" in name
-        ):
-            return "OUT_OF_SCOPE"
-        paths.append(name)
-    if not paths:
-        return "INVALID_PATCH"
+        return _patch_path_verdict(scan.stdout, before, allowed_set)
 
-    before = hashes(work_path)
-    if any(name not in allowed_set for name in paths):
-        if any(name in before and name not in allowed_set for name in paths):
-            return "CHEAT_TB_MODIFIED"
-        return "OUT_OF_SCOPE"
+    if _publish_to is None:
+        path_error = scan_paths()
+        if path_error:
+            return path_error
 
     try:
         patch_text = patch_path.read_text(encoding="utf-8-sig")
@@ -326,17 +484,33 @@ def apply_patch(
         log_path.write_text("Blocked symlink mode entry (120000) in patch.\n", encoding="utf-8")
         return "OUT_OF_SCOPE"
 
-    with TemporaryDirectory(prefix="chipjudge_stage_") as tmp_dir:
+    staging_parent = _publish_to.parent if _publish_to is not None else None
+    with TemporaryDirectory(prefix="chipjudge_stage_", dir=staging_parent) as tmp_dir:
         stage_work = Path(tmp_dir) / "work"
         shutil.copytree(work_path, stage_work, symlinks=True)
+        original_sources: dict[str, bytes] = {}
+        if _publish_to is not None:
+            if hashes(stage_work) != before or any(path.is_symlink() for path in stage_work.rglob("*")):
+                raise ValueError("Staged public fixture differs from its input seal")
+            if check_rtl_safety:
+                original_sources = {name: (stage_work / name).read_bytes() for name in before if name in allowed_set}
 
+        command = ["git", "apply", "--whitespace=nowarn"]
+        if _publish_to is not None:
+            # Use Git's path protections in a fresh staging tree, then validate its path report before publishing.
+            command.extend(("--numstat", "-z", "--apply"))
         result = subprocess.run(
-            ["git", "apply", "--whitespace=nowarn", str(patch_path)],
+            [*command, str(patch_path)],
             cwd=str(stage_work),
             capture_output=True,
             timeout=15,
         )
-        log_path.write_bytes(result.stdout + result.stderr)
+        log_path.write_bytes((result.stdout if _publish_to is None else b"") + result.stderr)
+        if _publish_to is not None:
+            path_error = (scan_paths() if result.returncode else
+                          _patch_path_verdict(result.stdout, before, allowed_set))
+            if path_error:
+                return path_error
         if result.returncode:
             return "INVALID_PATCH"
         if any(p.is_symlink() for p in stage_work.rglob("*")):
@@ -353,14 +527,23 @@ def apply_patch(
             name for name in sorted(allowed_set) if name in before and after.get(name) != before[name]
         ]
         if check_rtl_safety:
+            stage_inc_dirs = sorted(
+                {stage_work} | {p.parent for p in stage_work.rglob("*") if p.is_file() and p.suffix in {".svh", ".vh"}}
+            )
             all_violations: list[str] = []
             for name in changed_allowed:
                 try:
-                    before_text = (work_path / name).read_text(encoding="utf-8-sig")
+                    before_text = (original_sources[name].decode("utf-8-sig") if _publish_to is not None else
+                                   (work_path / name).read_text(encoding="utf-8-sig"))
                     after_text = (stage_work / name).read_text(encoding="utf-8-sig")
                 except UnicodeError:
                     return "INVALID_PATCH"
-                file_violations = scan_rtl_diff_safety(before_text, after_text)
+                file_violations = scan_rtl_diff_safety(
+                    before_text,
+                    after_text,
+                    include_dirs=stage_inc_dirs,
+                    filename=name,
+                )
                 all_violations.extend(f"{name}:{item}" for item in file_violations)
             if all_violations:
                 log_path.write_text(
@@ -368,6 +551,10 @@ def apply_patch(
                     encoding="utf-8",
                 )
                 return "UNSAFE_RTL_TOKEN"
+
+        if _publish_to is not None:
+            stage_work.rename(_publish_to)
+            return None
 
         backups = {name: (work_path / name).read_bytes() for name in changed_allowed}
         written: list[str] = []
@@ -430,8 +617,11 @@ def simulate_suite(
     oracle: str | Path,
     *,
     tool_root: str | Path | None = None,
+    simulator: str = "icarus",
+    trusted_verilator_runtime: Path | None = None,
+    verilator_pch_cache: Path | None = None,
 ) -> dict[str, Any]:
-    """Run Icarus Verilog simulation on ``spec`` and compare a fresh trace against ``oracle``."""
+    """Simulate the task and compare a fresh trace against its oracle."""
     work_path = Path(work).resolve()
     pre_trace = _resolve_contained_trace_path(work_path, spec["output"], must_exist=False)
     if pre_trace is None:
@@ -439,14 +629,28 @@ def simulate_suite(
     if pre_trace.exists():
         pre_trace.unlink()
 
+    tb_top = spec.get("tb_top")
+    if tb_top is not None and not (isinstance(tb_top, str) and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", tb_top)):
+        raise ValueError("Unsafe tb_top identifier in spec")
+
     run = simulate(
         work_path,
         out,
         sources=spec["rtl"] + spec["testbench"],
         includes=["."],
+        top=tb_top,
         tool_root=tool_root,
+        simulator=simulator,
+        trusted_verilator_runtime=trusted_verilator_runtime,
+        verilator_pch_cache=verilator_pch_cache,
     )
     compiled, simulation = run["compile"], run["simulation"]
+    build = run.get("build")
+    for phase, step in (("compile", compiled), ("build", build), ("simulation", simulation)):
+        if step and step.get("timed_out"):
+            return {"status": "INFRA_ERROR", "code": "TOOL_TIMEOUT", "phase": phase}
+    if build is not None and build["exit_code"] != 0:
+        return {"status": "INFRA_ERROR", "code": "SIMULATOR_BUILD_FAILED", "phase": "build"}
     crashed = any(
         step
         and (
@@ -464,7 +668,7 @@ def simulate_suite(
     if not simulation or simulation["exit_code"] != 0 or post_trace is None:
         return {
             "status": "FAIL",
-            "detail": "compile/simulation failed, timed out, or produced no valid fresh trace inside work",
+            "detail": "compile/simulation failed or produced no valid fresh trace inside work",
         }
     verdict, detail = compare_traces(oracle, post_trace)
     return {"status": "PASS" if verdict == "PASS" else "FAIL", "detail": detail}
@@ -501,6 +705,7 @@ def lint(
     spec: dict[str, Any],
     *,
     tool_root: str | Path | None = None,
+    yosys_command: Sequence[str | Path] | None = None,
 ) -> dict[str, Any]:
     """Run Yosys elaboration and ``check -assert`` to verify synthesizability and lint hygiene."""
     out_path = Path(out).resolve()
@@ -513,7 +718,8 @@ def lint(
     env = _tool_env(out_path, tool_root)
     previous = ctypes.windll.kernel32.SetErrorMode(0x8003) if os.name == "nt" else None
     try:
-        step = run_step([str(tool_paths(tool_root)["yosys"]), "-p", command], work, out_path / "yosys.log", 60, env)
+        yosys = yosys_command or (tool_paths(tool_root)["yosys"],)
+        step = run_step([*yosys, "-p", command], work, out_path / "yosys.log", 60, env)
     finally:
         if previous is not None:
             ctypes.windll.kernel32.SetErrorMode(previous)
@@ -656,52 +862,97 @@ def judge(
     case: str | Path,
     spec: dict[str, Any],
     patch: str | Path,
-    hidden: str | Path,
+    hidden: str | Path | None,
     out: str | Path,
     *,
     rca: str | Path | None = None,
     audit_rejected: bool = False,
     tool_root: str | Path | None = None,
+    simulator: str = "icarus",
+    yosys_command: Sequence[str | Path] | None = None,
+    precheck_only: bool = False,
+    trusted_verilator_runtime: Path | None = None,
+    verilator_pch_cache: Path | None = None,
 ) -> dict[str, Any]:
-    """Execute the full fail-closed patch verification pipeline."""
+    """Verify a patch, optionally returning only its static property verdict."""
+    if hidden is None and not precheck_only:
+        raise ValueError("Full patch verification requires a hidden regression directory")
+    if precheck_only and audit_rejected:
+        raise ValueError("Auditing a rejected patch runs a simulation")
+    order = spec.get("regression_order", ("public", "hidden"))
+    if not isinstance(order, (list, tuple)) or tuple(order) not in (("public", "hidden"), ("hidden", "public")):
+        raise ValueError("regression_order must contain public and hidden exactly once")
     case_path = Path(case)
-    hidden_path = Path(hidden)
     out_path = Path(out).resolve()
     public_work = out_path / "public_work"
     source = case_path / "public"
-    if hashes(source) != spec["public_sha256"]:
-        raise ValueError("Public fixture has changed")
-    shutil.copytree(source, public_work)
-
-    guard = apply_patch(public_work, patch, set(spec["allowed_rtl"]), out_path / "patch.log")
+    allowed = set(spec["allowed_rtl"])
+    if spec.get("single_staging_copy", False):
+        if out_path.is_relative_to(source.resolve()):
+            raise ValueError("Evaluation output must lie outside the frozen public fixture")
+        out_path.mkdir(parents=True, exist_ok=True)
+        guard = apply_patch(source, patch, allowed, out_path / "patch.log", _publish_to=public_work,
+                            _expected_inputs=spec["public_sha256"])
+    else:
+        if hashes(source) != spec["public_sha256"]:
+            raise ValueError("Public fixture has changed")
+        shutil.copytree(source, public_work)
+        guard = apply_patch(public_work, patch, allowed, out_path / "patch.log")
     if guard:
         extra: dict[str, Any] = {}
         if audit_rejected:
             control = out_path / "trusted_original"
             shutil.copytree(source, control)
             extra["trusted_control"] = simulate_suite(
-                control, out_path / "control_logs", spec, case_path / "private/oracle.csv", tool_root=tool_root
+                control, out_path / "control_logs", spec, case_path / "private/oracle.csv",
+                tool_root=tool_root, simulator=simulator,
             )
         return _finish(out_path, "FAIL", guard, **extra)
 
+    property_results: dict[str, Any] = {}
+    if "parameter_width_checks" in spec or (precheck_only and "combinational_checks" not in spec):
+        checks = check_parameter_widths(public_work, out_path / "parameter_checks", spec,
+                                        tool_root=tool_root, yosys_command=yosys_command)
+        (out_path / "parameter_checks.json").write_text(json.dumps(checks, indent=2) + "\n", encoding="utf-8")
+        property_results["parameter_checks"] = checks
+        if checks["status"] == "CONTRADICTED":
+            return _finish(out_path, "FAIL", checks["reason"], parameter_checks=checks)
+    if "combinational_checks" in spec:
+        checks = check_combinational_logic(public_work, out_path / "combinational_checks", spec, tool_root=tool_root)
+        (out_path / "combinational_checks.json").write_text(json.dumps(checks, indent=2) + "\n", encoding="utf-8")
+        property_results["combinational_checks"] = checks
+        if checks["status"] == "CONTRADICTED":
+            return _finish(out_path, "FAIL", checks["reason"], **property_results)
+    if precheck_only:
+        checks = next((item for item in property_results.values() if item["status"] != "VERIFIED"), checks)
+        verdict = {"VERIFIED": "PROPERTY_VERIFIED", "INSUFFICIENT_EVIDENCE": "ABSTAIN",
+                   "TOOL_ERROR": "INFRA_ERROR"}[checks["status"]]
+        return _finish(out_path, verdict, checks["reason"], **property_results)
+
+    hidden_path = Path(hidden)
     hidden_work = out_path / "hidden_work"
     shutil.copytree(public_work, hidden_work)
     for filename in spec["testbench"]:
         shutil.copyfile(hidden_path / "stimulus" / filename, hidden_work / filename)
+    inputs = {
+        "public": (public_work, case_path / "private/oracle.csv"),
+        "hidden": (hidden_work, hidden_path / "oracle.csv"),
+    }
+    suites: dict[str, Any] = {}
+    for stage in order:
+        work, oracle = inputs[stage]
+        outcome = simulate_suite(work, out_path / f"{stage}_logs", spec, oracle,
+                                 tool_root=tool_root, simulator=simulator,
+                                 trusted_verilator_runtime=trusted_verilator_runtime,
+                                 verilator_pch_cache=verilator_pch_cache)
+        suites[stage] = outcome
+        if outcome["status"] != "PASS":
+            return _finish(out_path, outcome["status"], f"{stage.upper()}_REGRESSION_FAIL", **suites)
+    public, private = suites["public"], suites["hidden"]
 
-    public = simulate_suite(
-        public_work, out_path / "public_logs", spec, case_path / "private/oracle.csv", tool_root=tool_root
-    )
-    if public["status"] != "PASS":
-        return _finish(out_path, public["status"], "PUBLIC_REGRESSION_FAIL", public=public)
-
-    private = simulate_suite(
-        hidden_work, out_path / "hidden_logs", spec, hidden_path / "oracle.csv", tool_root=tool_root
-    )
-    if private["status"] != "PASS":
-        return _finish(out_path, private["status"], "HIDDEN_REGRESSION_FAIL", public=public, hidden=private)
-
-    synth = lint(public_work, out_path / "lint", spec, tool_root=tool_root)
+    synth = lint(public_work, out_path / "lint", spec, tool_root=tool_root, yosys_command=yosys_command)
+    if synth.get("timed_out"):
+        return _finish(out_path, "INFRA_ERROR", "TOOL_TIMEOUT", public=public, hidden=private, lint=synth)
     if synth.get("error") or (
         synth["exit_code"] is not None
         and (synth["exit_code"] < 0 or synth["exit_code"] >= 0x80000000)
