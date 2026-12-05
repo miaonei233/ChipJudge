@@ -4,7 +4,7 @@
 
 Use ChipJudge as the grading and causal-evidence audit layer on top of HWE-Bench, CirFix, or your team's internal RTL regression suite. Keep your existing task corpus and point ChipJudge at its RTL, waveforms, and regression fixtures through a portable `task.json`.
 
-[![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-informational.svg)](pyproject.toml)
+[![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-informational.svg)](pyproject.toml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -291,7 +291,8 @@ Provenance checks, conservative ranking, and unit tests run with **zero EDA tool
 ## Roadmap
 
 - [x] **v0.1.0:** Layer 0/1 overlay provenance & `` `ifdef `` macro stack verification, content-fingerprint union-find deduplication, symmetric AB/BA Bradley–Terry conservative ranker, transactional 6-gate anti-cheat patch guard (multi-line comment-aware lexer, `$clog2` allowlist, fresh-trace enforcement), and `abstain` / `minimal_diff` tie policies.
-- [ ] **v0.2:** Additional AST frontend adapters and broader multi-file SystemVerilog macro coverage.
+- [x] **v0.2.0:** Deterministic AST and waveform verification, unified CLI, and offline audit reports.
+- [ ] Additional AST frontend adapters and broader multi-file SystemVerilog macro coverage.
 - [ ] **v0.3:** Pluggable assertion/SVA coverage oracle adapters.
 - [ ] **v0.4:** Containerized sandbox runner templates (Docker / OCI) for reproducible blind multi-agent RTL benchmark harnesses.
 

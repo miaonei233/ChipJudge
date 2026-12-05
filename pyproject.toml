@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chipjudge"
-version = "0.1.0"
+version = "0.2.0"
 description = "Fail-closed evidence verification, Bradley-Terry conservative ranking, and anti-cheat RTL patch judging for chip debugging agents."
 readme = "README.md"
 license = "MIT"

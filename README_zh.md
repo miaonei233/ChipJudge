@@ -4,7 +4,7 @@
 
 它可以作为 HWE-Bench、CirFix 或芯片团队内部回归集之上的确定性阅卷与因果证据链审计层。评测方沿用已有题库，通过可移植的 `task.json` 接入 RTL、波形和回归用例。
 
-[![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-informational.svg)](pyproject.toml)
+[![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-informational.svg)](pyproject.toml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -332,7 +332,8 @@ chipjudge/
 ## 路线图（Roadmap）
 
 - [x] **v0.1.0：** Layer 0/1 Overlay 溯源与 `` `ifdef `` 宏栈核验、内容指纹并查集去重、对称 AB/BA 贝叶斯 Bradley–Terry 保守排序器、事务隔离 6 门控防作弊补丁守卫（字符串与跨行注释感知词法器、`$clog2` 可综合白名单、新鲜轨迹强校验、多文件异常回滚）与 `abstain` / `minimal_diff` 平局策略。
-- [ ] **v0.2：** 扩展 AST 前端适配与跨文件宏覆盖范围，优化大规模 SoC 的轻量校验，探索轻量 Yosys 形式等价检查（CEC）。
+- [x] **v0.2.0** 已提供确定性 AST 和波形校验、统一命令行及离线审计报告。
+- [ ] 扩展 AST 前端适配与跨文件宏覆盖范围，优化大规模 SoC 的轻量校验，探索轻量 Yosys 形式等价检查（CEC）。
 - [ ] **v0.3：** 可插拔 SVA 断言/覆盖率判分适配器。
 - [ ] **v0.4：** 容器化隔离评测模板（Docker / OCI），支持可复现的盲测多智能体 RTL 评测流水线。
 

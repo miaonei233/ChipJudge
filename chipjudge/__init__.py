@@ -1,12 +1,13 @@
 # ==============================================================================
 # File          : chipjudge/__init__.py
 # Author        : miaonei (喵内)
-# Version       : 0.1.0
-# Last Modified : 2026-11-30
+# Version       : 0.2.0
+# Last Modified : 2026-12-06
 # License       : MIT (SPDX-License-Identifier: MIT)
 # Copyright     : Copyright (c) 2026 miaonei (喵内)
 # Description   : Top-level public API and package metadata for ChipJudge.
 # Change Log    :
+#   - 0.2.0 (2026-12-06): Bump the package version for the v2 release.
 #   - 0.1.0 (2026-11-30) [miaonei (喵内)]: Initial open-source release.
 # ==============================================================================
 
@@ -60,7 +61,7 @@ from .reporter import render_audit_html, render_audit_markdown, render_rank_html
 from .sim_runner import simulate, tool_paths
 from .single import judge_single
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __author__ = "miaonei (喵内)"
 
 __all__ = [
