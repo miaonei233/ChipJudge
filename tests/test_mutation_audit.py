@@ -12,7 +12,7 @@
 
 """Regression tests for deterministic testbench mutation audits."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
@@ -135,3 +135,60 @@ class MutationAuditTests(unittest.TestCase):
                 simulate.return_value = {"compile": {"exit_code": compiled},
                                          "simulation": None if simulated is None else {"exit_code": simulated}}
                 self.assertEqual(runner(Path(tmp))["status"], expected)
+
+
+    def test_failed_simulation_log_is_bounded_redacted_and_retained(self):
+        with TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            work = parent / "work"
+            work.mkdir()
+            destination = parent / "raw"
+            raw = ""
+
+            def fake_sim(workdir, logs, **_):
+                nonlocal raw
+                logs.mkdir()
+                raw = "x" * 20000 + f"\n{workdir / 'dut.sv'}: syntax error\n{logs / 'compile.log'}\n"
+                (logs / "compile.log").write_text(raw, encoding="utf-8")
+                return {"compile": {"exit_code": 1}}
+
+            runner = make_simulation_runner(sources=["dut.sv"], keep_logs=destination)
+            with patch("chipjudge.mutation_audit.simulate", side_effect=fake_sim):
+                result = runner(work)
+            self.assertEqual(result["status"], "COMPILE_ERROR")
+            self.assertIn("syntax error", result["detail"])
+            self.assertIn("<temporary>", result["log_excerpt"])
+            self.assertNotIn(str(work), result["log_excerpt"])
+            self.assertLessEqual(len(result["log_excerpt"]), 2000)
+            self.assertEqual((destination / "baseline" / "compile.log").read_text(encoding="utf-8"), raw)
+
+    def test_cli_separates_tool_failure_and_baseline_failure_and_preserves_existing_logs(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rtl, tb = root / "dut.sv", root / "tb.sv"
+            rtl.write_text("module dut; endmodule\n", encoding="utf-8")
+            tb.write_text("module tb; endmodule\n", encoding="utf-8")
+            existing = root / "logs"
+            existing.mkdir()
+            marker = existing / "sentinel"
+            marker.write_text("keep", encoding="utf-8")
+            args = ["audit-tb", "--rtl", str(rtl), "--testbench", str(tb)]
+            for exit_code, detail, expected in ((1, "syntax error", 2), (127, "g++: command not found", 4),
+                                                (0xc0000135, "", 4)):
+                with self.subTest(exit_code=exit_code):
+                    def fake_sim(work, logs, **_):
+                        logs.mkdir()
+                        (logs / "compile.log").write_text(detail, encoding="utf-8")
+                        return {"compile": {"exit_code": exit_code}}
+
+                    with patch("chipjudge.mutation_audit.simulate", side_effect=fake_sim):
+                        with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+                            self.assertEqual(cli_main(args), expected)
+                    output = stdout.getvalue() + stderr.getvalue()
+                    self.assertIn(detail or "0xc0000135", output)
+            with patch("chipjudge.mutation_audit.simulate") as simulate:
+                with redirect_stderr(StringIO()) as stderr:
+                    self.assertEqual(cli_main([*args, "--keep-logs", str(existing)]), 3)
+                self.assertIn("new directory", stderr.getvalue())
+                simulate.assert_not_called()
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")

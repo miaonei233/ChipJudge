@@ -217,7 +217,8 @@ def run_step(
                 [str(arg) for arg in command],
                 cwd=str(cwd),
                 env=env,
-                stdin=subprocess.DEVNULL,
+                # An empty pipe supplies EOF without passing the Windows NUL handle to native EDA tools.
+                input=b"",
                 stdout=handle,
                 stderr=subprocess.STDOUT,
                 timeout=timeout,
@@ -280,6 +281,9 @@ def simulate(
         installed_data = root / "share" / "verilator" if root else None
         if installed_data and installed_data.is_dir():
             env.setdefault("VERILATOR_ROOT", installed_data.as_posix())
+        verilator_root = env.get("VERILATOR_ROOT")
+        if verilator_root and not (Path(verilator_root) / "include" / "verilated.h").is_file():
+            raise RuntimeError("VERILATOR_ROOT must point to a Verilator data directory with include/verilated.h")
         obj = log_path / "obj"
         image = obj / _exe_name("Vchipjudge")
         args = [

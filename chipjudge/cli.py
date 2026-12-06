@@ -890,6 +890,7 @@ def _cmd_audit_tb(args: argparse.Namespace) -> int:
             raise ValueError("Simulation requires --testbench or a task spec with testbench files")
         runner = make_simulation_runner(
             sources=list(sources), includes=[".", *cfg["include_dirs"]], defines=cfg["defines"],
+            keep_logs=args.keep_logs,
             top=args.top or spec.get("tb_top"), simulator=cfg["simulator"], tool_root=cfg["tool_root"],
         )
         result = audit_testbench(sources, runner, target_files=targets,
@@ -991,6 +992,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tb.add_argument("--simulator", choices=["verilator", "icarus"], help="RTL simulator backend")
     p_tb.add_argument("--tool-root", help="EDA toolchain directory")
     p_tb.add_argument("--top", help="Testbench top module")
+    p_tb.add_argument("--keep-logs", type=Path, help="New directory for raw simulation logs")
     p_tb.set_defaults(func=_cmd_audit_tb)
 
     return parser

@@ -16,7 +16,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from difflib import unified_diff
+from itertools import count
+import os
 from pathlib import Path, PurePosixPath
+import re
+import shutil
 from tempfile import TemporaryDirectory
 from typing import Any
 
@@ -220,6 +224,8 @@ def audit_testbench(
         classification = _RUNNER_OUTCOMES[outcome["status"]]
         counts[classification] += 1
         row = {**mutant, "status": classification, "detail": outcome.get("detail")}
+        if "log_excerpt" in outcome:
+            row["log_excerpt"] = outcome["log_excerpt"]
         result["mutants"].append(row)
         if classification == "survived":
             result["survivors"].append(row)
@@ -235,22 +241,79 @@ def audit_testbench(
     return result
 
 
-def make_simulation_runner(*, sources: Sequence[str], **options: Any) -> Runner:
-    """Adapt a trusted testbench using simulator exit status to report failures."""
+_INFRA_LOG = re.compile(
+    r"(?im)(?:\b(?:g\+\+|clang\+\+|make|vvp|ivl|iverilog|verilator)(?:\.exe)?(?:[:'\s]+)(?:command )?not found"
+    r"|error while loading shared libraries|(?:cannot|failed to) load [^\n]*\.dll"
+    r"|(?:VERILATOR_ROOT[^\n]*(?:invalid|not found|inconsistent|nonexistent|does not|cannot))"
+    r"|cannot find [^\n]*(?:verilator\.mk|verilated\.mk|verilated\.h)"
+    r"|(?:verilator\.mk|verilated\.mk|verilated\.h): No such file"
+    r"|(?:CreateProcess|execvp)[^\n]*failed)"
+)
+_STEP_LOGS = {"compile": "compile.log", "build": "build.log", "pch_build": "pch_build.log", "simulation": "sim.log"}
+
+
+def _failure_excerpt(log: Path, roots: Sequence[Path], fallback: str) -> str:
+    if log.is_file():
+        with log.open("rb") as handle:
+            handle.seek(max(0, log.stat().st_size - 16384))
+            raw = handle.read(16384).decode("utf-8", errors="replace")
+    else:
+        raw = ""
+    text = raw.strip() or fallback
+    for root in sorted(set(roots), key=lambda path: len(str(path)), reverse=True):
+        for spelling in {str(root), root.as_posix()}:
+            text = re.sub(re.escape(spelling), "<temporary>", text, flags=re.IGNORECASE if os.name == "nt" else 0)
+    return text[-2000:]
+
+
+def make_simulation_runner(
+    *, sources: Sequence[str], keep_logs: str | Path | None = None, **options: Any,
+) -> Runner:
+    """Adapt simulator exit status and logs to the testbench audit runner contract."""
+    destination = Path(keep_logs).resolve() if keep_logs is not None else None
+    if destination is not None:
+        try:
+            destination.mkdir(parents=True)
+        except FileExistsError as exc:
+            raise ValueError("--keep-logs requires a new directory") from exc
+    runs = count()
+
     def run(workdir: Path) -> dict[str, Any]:
+        run_number = next(runs)
         with TemporaryDirectory(prefix="chipjudge-tb-logs-") as directory:
-            result = simulate(workdir, Path(directory) / "logs",
-                              sources=[workdir / _relative_name(name) for name in sources], **options)
-        for name in ("compile", "build", "simulation"):
-            step = result.get(name)
-            if step and step.get("timed_out"):
-                return {"status": "TIMEOUT", "detail": name}
-            if step and step.get("error"):
-                raise RuntimeError(f"Simulator could not execute {name}")
-            if step and step.get("exit_code") != 0:
+            logs = Path(directory) / "logs"
+            try:
+                result = simulate(workdir, logs, sources=[workdir / _relative_name(name) for name in sources], **options)
+            finally:
+                if destination is not None and logs.is_dir():
+                    saved = destination / ("baseline" if run_number == 0 else f"M{run_number:03d}")
+                    saved.mkdir()
+                    for path in logs.glob("*.log"):
+                        shutil.copyfile(path, saved / path.name)
+            for name, logfile in _STEP_LOGS.items():
+                step = result.get(name)
+                if not step or (step.get("exit_code") == 0 and not step.get("error") and not step.get("timed_out")):
+                    continue
+                if name == "pch_build" and result.get("simulation") is not None:
+                    continue  # An optional PCH attempt can fall back to a normal build.
+                code = step.get("exit_code")
+                excerpt = _failure_excerpt(logs / logfile, (Path(directory), workdir), step.get("error") or "")
+                detail = f"{name} timed out" if step.get("timed_out") else f"{name} exited with code {code}"
+                if code is not None and code >= 0x80000000:
+                    detail += f" (Windows status 0x{code:08x}; check the simulator and its runtime DLLs)"
+                if excerpt:
+                    detail += f": {excerpt}"
+                if step.get("timed_out"):
+                    return {"status": "TIMEOUT", "detail": detail, "log_excerpt": excerpt}
+                # Verilator may abort after the testbench's explicit $stop/$fatal.
+                assertion_exit = name == "simulation" and code == -6 and (
+                    "Assertion failed" in excerpt or "Verilog $stop" in excerpt)
+                if (step.get("error") or code is None or code >= 0x80000000
+                        or (code < 0 and not assertion_exit) or _INFRA_LOG.search(excerpt)):
+                    raise RuntimeError(f"Simulator tool failure: {detail}")
                 return {"status": "FAIL" if name == "simulation" else "COMPILE_ERROR",
-                        "detail": f"{name} exited with code {step['exit_code']}"}
-        if result.get("simulation") is None:
-            raise RuntimeError("Simulator did not produce a runtime result")
+                        "detail": detail, "log_excerpt": excerpt}
+            if result.get("simulation") is None:
+                raise RuntimeError("Simulator did not produce a runtime result")
         return {"status": "PASS"}
     return run
