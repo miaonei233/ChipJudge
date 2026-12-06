@@ -45,6 +45,9 @@ Issues = "https://github.com/miaonei233/ChipJudge/issues"
 ast = [
     "pyslang",
 ]
+fst = [
+    "pylibfst",
+]
 dev = [
     "pytest>=7.4",
 ]

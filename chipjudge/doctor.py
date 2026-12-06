@@ -117,8 +117,12 @@ def diagnose_environment(*, tool_root: str | Path | None = None,
 def format_doctor(report: dict[str, Any]) -> str:
     """Format the feature matrix for a terminal."""
     env = report["environment"]
-    lines = [f"Python {env['python']} | {env['os']} | stdout {env['stdout_encoding']}",
-             f"{'Feature':28} {'Status':12} Setup"]
+    lines = [f"Python {env['python']} | {env['platform']} | stdout {env['stdout_encoding']}"]
+    for name, item in report["dependencies"].items():
+        state = item["version"] or ("available" if item["available"] else "missing")
+        lines.append(f"  {name}: {state}")
+    lines.extend(f"  {name}: {location or 'not found'}" for name, location in report["tools"].items())
+    lines.extend(("", f"{'Feature':28} {'Status':12} Setup"))
     lines.extend(f"{name:28} {row['status']:12} {row['suggestion']}"
                  for name, row in report["features"].items())
     return "\n".join(lines)

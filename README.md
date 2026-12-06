@@ -23,6 +23,22 @@ The demo creates a small clocked circuit, synthetic faulty and reference VCD tra
 
 ## v0.3.0-dev
 
+### Start a local task
+
+Run `chipjudge doctor` to see detected tools and the feature matrix. Use `--json` for scripts or `--strict` to require pyslang and at least one discovered simulation toolchain. Discovery checks executable availability and configuration.
+
+```sh
+python -m pip install -e ".[ast]"
+chipjudge doctor --json
+chipjudge init-task counter-task
+cd counter-task
+chipjudge verify-rca --task task.json --answer answer.json
+chipjudge audit --task task.json --answer answer.json --patch fix.patch --guard-only
+chipjudge audit-tb --task task.json --dry-run-mutants
+```
+
+Add the `fst` extra for native FST replay. The generated task includes strong and weak simulator testbenches. With Icarus available, run `chipjudge audit-tb --task task.json --simulator icarus --keep-logs counter-logs` from the task directory. Use a new log directory. The summary includes short, path-redacted failure excerpts and exit `4` identifies simulator tool or environment failures.
+
 ### Testbench mutation audit
 
 Run an AST-only preview against a public RTL file.
@@ -50,7 +66,7 @@ Custom AST frontends can implement `StructuralBackend.build_graph()`. `build_sig
 ]
 ```
 
-Wire a reader adapter, such as a wrapper around Verdi `fsdbreport`, to `verify-rca` or `audit` with `--fsdb-index slices.json --fsdb-reader fsdb-json-reader`. Use `--ref-fsdb-index` for a reference trace and repeat `--fsdb-reader-arg` for reader arguments. A reader receives a JSON object on stdin with `operation` and `path`. For `signals`, emit an array of fully qualified names. For `value_at`, read `signal` and `time_ns` and emit a four-state bit string or `null`. For `transitions`, read `signal`, `start_ns` and `end_ns` and emit ordered `[time_ns, value]` pairs within the window. Include the value at the window start when available. Request times are decimal nanosecond strings. A reader failure or timeout exits with code `4`. See the [adapter implementation](chipjudge/fsdb_adapter.py).
+Wire a reader adapter, such as a wrapper around Verdi `fsdbreport`, to `verify-rca` or `audit` with `--fsdb-index slices.json --fsdb-reader fsdb-json-reader`. Use `--ref-fsdb-index` for a reference trace and repeat `--fsdb-reader-arg` for reader arguments. A reader receives a JSON object on stdin with `operation` and `path`. For `signals`, emit an array of fully qualified names. For `value_at`, read `signal` and `time_ns` and emit a four-state bit string or `null`. For `transitions`, read `signal`, `start_ns` and `end_ns` and emit ordered `[time_ns, value]` pairs within the window. Include the value at the window start when available. Request times are decimal nanosecond strings. A reader failure or timeout exits with code `4`. Use the [Verdi reader template](examples/fsdb_verdi_reader_template.py) to bridge a local `fsdbreport` installation. Configure catalog entries with repeated `--signal` arguments and pass the template to the backend with `--fsdb-reader python --fsdb-reader-arg examples/fsdb_verdi_reader_template.py` plus the reader arguments. Confirm that your Verdi version emits the window's starting sample and the expected time unit. Run `python examples/fsdb_verdi_reader_template.py --self-test` to verify the bundled CSV parser offline. See the [adapter implementation](chipjudge/fsdb_adapter.py).
 
 ### MCP over stdio
 
@@ -64,7 +80,7 @@ With the AST extra installed, register the local `chipjudge-mcp` executable in y
 }
 ```
 
-The server offers RCA verification, static patch guarding, joint public auditing, ranking and mutation preview. Submit preprocessed RTL text as a map of relative filenames to contents in `rtl_sources`, plus the tool's `causal_chain`, unified `patch` or optional `waveform_vcd` text as needed. Mutation preview takes `source_text`, and ranking takes a `candidates` array. Tools accept inline data. Patch guarding uses Git in a temporary workspace. See the [MCP tool schemas](chipjudge/mcp_server.py).
+The server offers RCA verification, static patch guarding, joint public auditing, ranking and mutation preview. Submit RTL text as a map of relative filenames to contents in `rtl_sources`, plus the tool's `causal_chain`, unified `patch` or optional `waveform_vcd` text as needed. Mutation preview takes `source_text`, and ranking takes a `candidates` array. Tools accept inline data and self-contained Verilog macros and directives. External source directives such as `` `include `` are rejected. Patch guarding uses Git in a temporary workspace. See the [MCP tool schemas](chipjudge/mcp_server.py).
 
 ## v2 CLI
 

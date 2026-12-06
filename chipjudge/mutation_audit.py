@@ -270,7 +270,7 @@ def make_simulation_runner(
     *, sources: Sequence[str], keep_logs: str | Path | None = None, **options: Any,
 ) -> Runner:
     """Adapt simulator exit status and logs to the testbench audit runner contract."""
-    destination = Path(keep_logs).resolve() if keep_logs is not None else None
+    destination = Path(keep_logs).absolute() if keep_logs is not None else None
     if destination is not None:
         try:
             destination.mkdir(parents=True)

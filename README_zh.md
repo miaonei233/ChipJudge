@@ -23,6 +23,22 @@ python -B -X utf8 examples/demo_05_v2_cli_audit.py --output-dir demo-reports
 
 ## v0.3.0-dev
 
+### 创建并运行本地任务
+
+用 `chipjudge doctor` 检查工具与功能可用性。用 `--json` 获取结构化结果。若要求安装 pyslang 且能找到至少一套仿真工具链，使用 `--strict`。探测检查可执行文件与配置。
+
+```sh
+python -m pip install -e ".[ast]"
+chipjudge doctor --json
+chipjudge init-task counter-task
+cd counter-task
+chipjudge verify-rca --task task.json --answer answer.json
+chipjudge audit --task task.json --answer answer.json --patch fix.patch --guard-only
+chipjudge audit-tb --task task.json --dry-run-mutants
+```
+
+原生 FST 回放可安装 `fst` extra。任务模板附带强、弱测试台。安装 Icarus 后，可在任务目录运行 `chipjudge audit-tb --task task.json --simulator icarus --keep-logs counter-logs`，日志目录需为新目录。摘要包含脱敏的错误片段，工具或环境故障返回退出码 `4`。
+
 ### 测试台变异充分性审计
 
 对公开 RTL 文件运行仅使用 AST 的变异预览。
@@ -50,7 +66,7 @@ python -B -X utf8 examples/demo_06_tb_mutation_audit.py --output-dir demo-report
 ]
 ```
 
-在 `verify-rca` 或 `audit` 中传入 `--fsdb-index slices.json --fsdb-reader fsdb-json-reader`，即可接入符合协议的读取器，例如封装 Verdi `fsdbreport` 的脚本。参考波形用 `--ref-fsdb-index`，读取器参数可重复传入 `--fsdb-reader-arg`。读取器从 stdin 接收含 `operation` 和 `path` 的 JSON 对象。`signals` 输出完整信号名数组。`value_at` 读取 `signal` 和 `time_ns`，输出四态位串或 `null`。`transitions` 读取 `signal`、`start_ns` 和 `end_ns`，输出窗口内有序的 `[time_ns, value]` 对。窗口起点有值时一并返回。请求时间使用十进制纳秒字符串。读取器失败或超时时退出码为 `4`。详见[适配器实现](chipjudge/fsdb_adapter.py)。
+在 `verify-rca` 或 `audit` 中传入 `--fsdb-index slices.json --fsdb-reader fsdb-json-reader`，即可接入符合协议的读取器，例如封装 Verdi `fsdbreport` 的脚本。参考波形用 `--ref-fsdb-index`，读取器参数可重复传入 `--fsdb-reader-arg`。读取器从 stdin 接收含 `operation` 和 `path` 的 JSON 对象。`signals` 输出完整信号名数组。`value_at` 读取 `signal` 和 `time_ns`，输出四态位串或 `null`。`transitions` 读取 `signal`、`start_ns` 和 `end_ns`，输出窗口内有序的 `[time_ns, value]` 对。窗口起点有值时一并返回。请求时间使用十进制纳秒字符串。读取器失败或超时时退出码为 `4`。可用 [Verdi 读取器模板](examples/fsdb_verdi_reader_template.py)接入本地 `fsdbreport`。用多个 `--signal` 填写信号目录，通过 `--fsdb-reader python --fsdb-reader-arg examples/fsdb_verdi_reader_template.py` 及相应读取器参数启动。请核对本机 Verdi 版本的时间单位及窗口起点采样。运行 `python examples/fsdb_verdi_reader_template.py --self-test` 可离线校验 CSV 解析。详见[适配器实现](chipjudge/fsdb_adapter.py)。
 
 ### MCP stdio 服务
 
@@ -64,7 +80,7 @@ python -B -X utf8 examples/demo_06_tb_mutation_audit.py --output-dir demo-report
 }
 ```
 
-服务提供 RCA 核验、静态补丁守卫、公开联合审计、排序和变异预览。将预处理后的 RTL 文本放入 `rtl_sources`，键为相对文件名，并按工具需要提供 `causal_chain`、统一格式 `patch` 或可选 `waveform_vcd` 文本。变异预览接收 `source_text`，排序接收 `candidates` 数组。工具使用随请求提交的数据。静态补丁守卫在临时目录中调用 Git。详见[MCP 工具参数](chipjudge/mcp_server.py)。
+服务提供 RCA 核验、静态补丁守卫、公开联合审计、排序和变异预览。将 RTL 文本放入 `rtl_sources`，键为相对文件名，并按工具需要提供 `causal_chain`、统一格式 `patch` 或可选 `waveform_vcd` 文本。变异预览接收 `source_text`，排序接收 `candidates` 数组。工具使用随请求提交的数据，并支持自包含的 Verilog 宏与指令。外部源文件指令（例如 `` `include ``）会被拒绝。静态补丁守卫在临时目录中调用 Git。详见[MCP 工具参数](chipjudge/mcp_server.py)。
 
 ## v2 命令行用法
 

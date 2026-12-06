@@ -1,0 +1,15 @@
+*.py text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.v text eol=lf
+*.sv text eol=lf
+*.vh text eol=lf
+*.svh text eol=lf
+*.vcd text eol=lf
+*.patch text eol=lf
+*.ps1 text eol=crlf
+*.fst binary

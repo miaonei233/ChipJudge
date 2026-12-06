@@ -2,6 +2,11 @@
 
 ## Unreleased (0.3.0-dev)
 
+- Add `doctor` and `init-task` for capability discovery and a runnable counter task.
+- Preserve simulator failure excerpts and optional raw logs. Classify native startup failures as tool errors and use independent standard I/O pipes for Windows EDA tools.
+- Accept self-contained preprocessing in MCP audits and check staged RTL for external directives before parsing.
+- Check three operating systems in CI and add a minimal-install job, an Icarus smoke task, and an offline-tested Verdi reader template.
+
 - Add `audit-tb`, deterministic single-site RTL mutations and offline testbench adequacy reports.
 - Add `StructuralBackend` and an indexed FSDB adapter for explicitly configured readers.
 - Add `chipjudge-mcp` with public RCA, patch guard, joint audit, ranking and mutation tools.

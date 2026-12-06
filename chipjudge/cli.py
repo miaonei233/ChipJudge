@@ -17,6 +17,9 @@ Subcommands:
   - ``judge-patch`` : Verify an RTL patch via AST anti-cheat guard and optional public/hidden simulation.
   - ``audit``       : Unified single-submission judge (RCA + Patch + Signal Alignment -> L0..L3).
   - ``rank``        : Multi-candidate Layer 2 hard elimination + Bradley-Terry ranking (L3 > L2 > L1).
+  - ``audit-tb``    : Measure testbench adequacy with deterministic RTL mutations.
+  - ``doctor``      : Inspect optional dependencies, EDA tools, and feature readiness.
+  - ``init-task``   : Create a portable counter task and its public fixtures.
 
 Exit codes:
   - ``0`` (EXIT_PASS)       : Verified / Passed / Valid leader selected.
@@ -63,6 +66,7 @@ from .reporter import (
     render_rank_markdown,
 )
 from .single import judge_single
+from .task_template import write_task_template
 
 
 EXIT_PASS = 0
@@ -884,6 +888,8 @@ def _cmd_audit_tb(args: argparse.Namespace) -> int:
     targets = [names[path] for path in rtl if path not in tb]
     if not 0 <= args.min_kill_rate <= 1:
         raise ValueError("min_kill_rate must be between 0 and 1")
+    if args.dry_run_mutants and args.keep_logs is not None:
+        raise ValueError("--keep-logs requires a simulator-backed audit")
     if args.dry_run_mutants:
         result = {"status": "PREVIEW", "mutants": _select_mutants(sources, targets, args.max_mutants)}
         code = EXIT_PASS
@@ -912,6 +918,12 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     if args.strict and (not report["dependencies"]["pyslang"]["available"]
                         or not any(report["simulators"].values())):
         return EXIT_TOOL_ERROR
+    return EXIT_PASS
+
+
+def _cmd_init_task(args: argparse.Namespace) -> int:
+    path = write_task_template(args.target_dir)
+    print(f"Created task in {path}")
     return EXIT_PASS
 
 
@@ -1014,6 +1026,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor.add_argument("--fsdb-reader", help="Optional FSDB reader executable")
     p_doctor.add_argument("--strict", action="store_true", help="Require pyslang and at least one simulation toolchain")
     p_doctor.set_defaults(func=_cmd_doctor)
+
+    p_init = sub.add_parser("init-task", help="Create a portable counter task in a new or empty directory")
+    p_init.add_argument("target_dir", type=Path)
+    p_init.set_defaults(func=_cmd_init_task)
 
     return parser
 

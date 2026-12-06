@@ -35,7 +35,7 @@ import re
 import shutil
 import subprocess
 import time
-from typing import Any, Sequence
+from typing import Any, BinaryIO, Sequence
 
 
 _VERILATOR_DIRECT_FEATURES = {
@@ -196,6 +196,15 @@ def _tool_env(tmp_dir: Path, tool_root: str | Path | None = None) -> dict[str, s
     }
 
 
+def _write_captured_output(handle: BinaryIO, stdout: bytes | None, stderr: bytes | None) -> None:
+    if stdout:
+        handle.write(stdout)
+    if stderr:
+        if stdout and not stdout.endswith(b"\n"):
+            handle.write(b"\n")
+        handle.write(stderr)
+
+
 def run_step(
     command: Sequence[str | Path],
     cwd: str | Path,
@@ -213,18 +222,20 @@ def run_step(
     }
     with log_path.open("wb") as handle:
         try:
-            proc = subprocess.run(
-                [str(arg) for arg in command],
-                cwd=str(cwd),
-                env=env,
-                # An empty pipe supplies EOF without passing the Windows NUL handle to native EDA tools.
-                input=b"",
-                stdout=handle,
-                stderr=subprocess.STDOUT,
-                timeout=timeout,
-            )
+            args = [str(arg) for arg in command]
+            if os.name == "nt":
+                # Native Windows EDA launchers can fail when inheriting redirected
+                # file handles or NUL. Separate pipes supply EOF and collect both logs.
+                proc = subprocess.run(args, cwd=str(cwd), env=env, input=b"",
+                                      capture_output=True, timeout=timeout)
+                _write_captured_output(handle, proc.stdout, proc.stderr)
+            else:
+                proc = subprocess.run(args, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
+                                      stdout=handle, stderr=subprocess.STDOUT, timeout=timeout)
             result["exit_code"] = proc.returncode
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as error:
+            if os.name == "nt":
+                _write_captured_output(handle, error.stdout, error.stderr)
             result["timed_out"] = True
         except OSError as error:
             result["error"] = str(error)
