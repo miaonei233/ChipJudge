@@ -106,6 +106,20 @@ def _normalize_ws(text: str) -> str:
     return re.sub(r"\s*([(),;{}\[\]])\s*", r"\1", text)
 
 
+def _syntax_signature(node: Any) -> str:
+    """Normalize syntax using token spellings, discarding trivia outside literals."""
+    def tokens(part: Any) -> Iterable[str]:
+        text = getattr(part, "rawText", None)
+        if isinstance(text, str):
+            if text:
+                yield text
+            return
+        for child in _children(part):
+            yield from tokens(child)
+
+    return " ".join(tokens(node))
+
+
 def _token_text(node: Any) -> str:
     """Return raw identifier/token text free of leading comment or whitespace trivia."""
     if node is None:
@@ -353,6 +367,7 @@ class AssignmentRecord:
     rhs_signals: tuple[str, ...]
     edge_kind: str  # "combinational" or "sequential"
     normalized_text: str
+    control_guard_path: tuple[tuple[str, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -404,6 +419,12 @@ class SignalDependencyGraph:
     instances: list[tuple[str, str, str]] = field(default_factory=list)  # (parent_mod, inst_name, child_mod)
     declared_signals: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     opaque_instances: list[_InstanceConnections] = field(default_factory=list)
+    _module_constants: dict[str, dict[str, tuple[tuple[str, ...], set[str]]]] = field(
+        default_factory=lambda: defaultdict(dict), repr=False,
+    )
+    _signal_width_reads: dict[str, dict[str, set[str]]] = field(
+        default_factory=lambda: defaultdict(dict), repr=False,
+    )
 
     def add_edge(self, edge: SignalEdge) -> None:
         if edge.src == edge.dst and edge.edge_kind == "combinational":
@@ -545,6 +566,59 @@ def _port_writable_signals(expr: Any) -> set[str]:
     return set()
 
 
+def _collect_module_declaration_dependencies(mod_node: Any, module: str, graph: SignalDependencyGraph) -> None:
+    """Record module-scope constant values and the symbols used in declared signal widths."""
+    constants = graph._module_constants[module]
+    widths = graph._signal_width_reads[module]
+
+    def reads(*nodes: Any) -> set[str]:
+        names: set[str] = set()
+        for node in nodes:
+            _collect_read_signals(node, names)
+        return names
+
+    header = mod_node.header
+    parameter_ports = getattr(header, "parameters", None)
+    members = list(mod_node.members)
+    parameters = list(_children(getattr(parameter_ports, "declarations", None)))
+    parameters.extend(member.parameter for member in members if member.kind == SyntaxKind.ParameterDeclarationStatement)
+    for declaration in parameters:
+        if declaration.kind != SyntaxKind.ParameterDeclaration:
+            continue
+        for item in _children(declaration.declarators):
+            if item.kind != SyntaxKind.Declarator:
+                continue
+            signature = (_syntax_signature(declaration.type), _syntax_signature(item.dimensions),
+                         _syntax_signature(item.initializer))
+            constants[_token_text(item.name)] = (signature, reads(declaration.type, item.dimensions, item.initializer))
+
+    def record_width(declarator: Any, data_type: Any) -> None:
+        if declarator.kind == SyntaxKind.Declarator:
+            names = reads(data_type, declarator.dimensions)
+            if names:
+                widths[_token_text(declarator.name)] = names
+
+    previous_type = None
+    for port in _children(getattr(header.ports, "ports", None)):
+        if getattr(port, "rawText", None) is not None:
+            continue
+        if port.kind != SyntaxKind.ImplicitAnsiPort:
+            previous_type = None
+            continue
+        if _syntax_signature(port.header):
+            previous_type = getattr(port.header, "dataType", None)
+        record_width(port.declarator, previous_type)
+    for member in members:
+        if member.kind in (SyntaxKind.DataDeclaration, SyntaxKind.NetDeclaration, SyntaxKind.PortDeclaration):
+            data_type = (getattr(member.header, "dataType", None) if member.kind == SyntaxKind.PortDeclaration
+                         else member.type)
+            for item in _children(member.declarators):
+                record_width(item, data_type)
+        elif member.kind == SyntaxKind.TypedefDeclaration:
+            name = _token_text(member.name)
+            constants[name] = ((_syntax_signature(member.type),), reads(member.type))
+
+
 def _collect_assignments_and_insts(
     mod_node: Any,
     module_name: str,
@@ -555,47 +629,76 @@ def _collect_assignments_and_insts(
 ) -> None:
     """Walk a module AST to collect assignments, control guards, and child instantiations."""
 
-    def walk_stmt(node: Any, edge_kind: str, guards: frozenset[str]) -> None:
+    def walk_stmt(
+        node: Any, edge_kind: str, guards: frozenset[str], path: tuple[tuple[str, ...], ...],
+    ) -> None:
         kind = getattr(node, "kind", None)
         if kind == SyntaxKind.ContinuousAssign:
             for child in _children(node):
-                walk_stmt(child, "combinational", guards)
+                walk_stmt(child, "combinational", guards, path)
             return
         if kind in (SyntaxKind.AlwaysCombBlock, SyntaxKind.AlwaysLatchBlock):
-            walk_stmt(getattr(node, "statement", None), "combinational", guards)
+            walk_stmt(getattr(node, "statement", None), "combinational", guards, path)
             return
         if kind == SyntaxKind.AlwaysFFBlock:
-            walk_stmt(getattr(node, "statement", None), "sequential", guards)
+            walk_stmt(getattr(node, "statement", None), "sequential", guards, path)
             return
         if kind == SyntaxKind.AlwaysBlock:
             block_kind = "sequential" if _event_control_is_sequential(node) else "combinational"
-            walk_stmt(getattr(node, "statement", None), block_kind, guards)
+            walk_stmt(getattr(node, "statement", None), block_kind, guards, path)
             return
         if kind in (SyntaxKind.InitialBlock, SyntaxKind.FinalBlock,
                     SyntaxKind.ConcurrentAssertionMember, SyntaxKind.ImmediateAssertionMember,
                     SyntaxKind.AssertPropertyStatement, SyntaxKind.ImmediateAssertStatement):
             return
-        if kind == SyntaxKind.ConditionalStatement:
+        if kind in (SyntaxKind.ConditionalStatement, SyntaxKind.IfGenerate):
+            generated = kind == SyntaxKind.IfGenerate
+            predicate = node.condition if generated else node.predicate
+            stmt = node.block if generated else node.statement
             cond_sigs: set[str] = set()
-            _collect_read_signals(getattr(node, "predicate", None), cond_sigs)
-            next_guards = guards | frozenset(cond_sigs)
-            walk_stmt(getattr(node, "statement", None), edge_kind, next_guards)
-            else_clause = getattr(node, "elseClause", None)
-            if else_clause is not None:
-                walk_stmt(getattr(else_clause, "clause", else_clause), edge_kind, next_guards)
+            _collect_read_signals(predicate, cond_sigs)
+            next_guards = guards | cond_sigs
+            condition = _syntax_signature(predicate)
+            qualifier = _token_text(getattr(node, "uniqueOrPriority", None))
+            walk_stmt(stmt, edge_kind, next_guards, (*path, ("if", qualifier, condition)))
+            if node.elseClause is not None:
+                walk_stmt(node.elseClause.clause, edge_kind, next_guards, (*path, ("else", qualifier, condition)))
             return
-        if kind == SyntaxKind.CaseStatement:
+        if kind in (SyntaxKind.CaseStatement, SyntaxKind.CaseGenerate):
+            generated = kind == SyntaxKind.CaseGenerate
+            selector = node.condition if generated else node.expr
             case_sigs: set[str] = set()
-            _collect_read_signals(getattr(node, "expr", None), case_sigs)
-            next_guards = guards | frozenset(case_sigs)
-            items = getattr(node, "items", None)
-            for item in _children(items) if items is not None else ():
-                walk_stmt(item, edge_kind, next_guards)
+            _collect_read_signals(selector, case_sigs)
+            mode = (_token_text(node.keyword if generated else node.caseKeyword),
+                    _token_text(getattr(node, "matchesOrInside", None)),
+                    _token_text(getattr(node, "uniqueOrPriority", None)))
+            prefix = (*mode, _syntax_signature(selector))
+            items = [item for item in _children(node.items)
+                     if item.kind in (SyntaxKind.StandardCaseItem, SyntaxKind.PatternCaseItem, SyntaxKind.DefaultCaseItem)]
+            labels = {}
+            for idx, item in enumerate(items):
+                if item.kind == SyntaxKind.StandardCaseItem:
+                    labels[idx] = [part for part in _children(item.expressions) if getattr(part, "rawText", None) is None]
+                elif item.kind == SyntaxKind.PatternCaseItem:
+                    labels[idx] = [item.pattern, item.expr]
+            for idx, item in enumerate(items):
+                label_nodes = labels.get(idx)
+                if label_nodes is None:
+                    label_nodes = [part for group in labels.values() for part in group]
+                    label = ("default", *sorted(" ".join(map(_syntax_signature, group)) for group in labels.values()))
+                else:
+                    label = ("arm", *(_syntax_signature(part) for part in label_nodes))
+                label_sigs: set[str] = set()
+                for part in label_nodes:
+                    _collect_read_signals(part, label_sigs)
+                stmt = item.statement if item.kind == SyntaxKind.PatternCaseItem else item.clause
+                walk_stmt(stmt, edge_kind, guards | case_sigs | label_sigs, (*path, (*prefix, *label)))
             return
         if kind == SyntaxKind.ForLoopStatement:
             loop_sigs: set[str] = set()
-            _collect_read_signals(getattr(node, "stopExpr", None), loop_sigs)
-            walk_stmt(getattr(node, "statement", None), edge_kind, guards | frozenset(loop_sigs))
+            _collect_read_signals(node.stopExpr, loop_sigs)
+            walk_stmt(node.statement, edge_kind, guards | loop_sigs,
+                      (*path, ("for", _syntax_signature(node.stopExpr))))
             return
         if _is_assignment_kind(kind):
             lhs_sigs: set[str] = set()
@@ -613,7 +716,8 @@ def _collect_assignments_and_insts(
                     lhs_signals=tuple(sorted(lhs_sigs)),
                     rhs_signals=tuple(sorted(rhs_sigs)),
                     edge_kind=eff_kind,
-                    normalized_text=_normalize_ws(str(node)),
+                    normalized_text=_syntax_signature(node),
+                    control_guard_path=path,
                 )
                 graph.assignments.append(rec)
                 for dst_sig in lhs_sigs:
@@ -665,9 +769,10 @@ def _collect_assignments_and_insts(
         if node is None:
             return
         for child in _children(node):
-            walk_stmt(child, edge_kind, guards)
+            walk_stmt(child, edge_kind, guards, path)
 
-    walk_stmt(mod_node, "combinational", frozenset())
+    _collect_module_declaration_dependencies(mod_node, module_name, graph)
+    walk_stmt(mod_node, "combinational", frozenset(), ())
 
 
 class StructuralBackend(ABC):
@@ -1192,11 +1297,45 @@ def verify_causal_chain_structure(
     }
 
 
-def _assignment_signature_counter(graph: SignalDependencyGraph) -> Counter[tuple[str, tuple[str, ...], str, str]]:
+def _assignment_signature_counter(
+    graph: SignalDependencyGraph,
+) -> Counter[tuple[str, tuple[str, ...], str, str, tuple[tuple[str, ...], ...]]]:
     return Counter(
-        (rec.module, rec.lhs_signals, rec.edge_kind, rec.normalized_text)
+        (rec.module, rec.lhs_signals, rec.edge_kind, rec.normalized_text, rec.control_guard_path)
         for rec in graph.assignments
     )
+
+
+def _changed_constant_dependents(
+    before: SignalDependencyGraph, after: SignalDependencyGraph, changed: dict[str, set[str]],
+) -> None:
+    for module in before._module_constants.keys() | after._module_constants.keys():
+        old = before._module_constants.get(module, {})
+        new = after._module_constants.get(module, {})
+        affected = {name for name in old.keys() | new.keys()
+                    if old.get(name, ((), set()))[0] != new.get(name, ((), set()))[0]}
+        if not affected:
+            continue
+        dependents: dict[str, set[str]] = defaultdict(set)
+        for constants in (old, new):
+            for name, (_, dependencies) in constants.items():
+                for dependency in dependencies:
+                    dependents[dependency].add(name)
+        pending = list(affected)
+        while pending:
+            newly_affected = dependents[pending.pop()] - affected
+            affected.update(newly_affected)
+            pending.extend(newly_affected)
+
+        for graph in (before, after):
+            widths = graph._signal_width_reads.get(module, {})
+            resized = {signal for signal, dependencies in widths.items() if dependencies & affected}
+            for record in graph.assignments:
+                if record.module == module and (
+                    affected.intersection(record.rhs_signals) or resized.intersection(record.rhs_signals)
+                    or resized.intersection(record.lhs_signals)
+                ):
+                    changed[module].update(record.lhs_signals)
 
 
 def extract_patch_modified_signals(
@@ -1215,8 +1354,9 @@ def extract_patch_modified_signals(
 
     changed: dict[str, set[str]] = defaultdict(set)
     for key in (before_cnt - after_cnt) | (after_cnt - before_cnt):
-        module, lhs_signals, _edge_kind, _text = key
+        module, lhs_signals, _edge_kind, _text, _guard_path = key
         changed[module].update(lhs_signals)
+    _changed_constant_dependents(before_graph, after_graph, changed)
     return dict(changed)
 
 

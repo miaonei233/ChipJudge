@@ -304,6 +304,99 @@ endmodule
         self.assertEqual(res["status"], "CONFLICT")
         self.assertEqual(res["reason"], "PATCH_RCA_SIGNAL_MISMATCH")
 
+    def test_patch_signals_include_assignments_under_changed_if_guard(self) -> None:
+        before = """module dut(input logic ready, pending, hold, output logic pop, valid, spare);
+always_comb begin
+    if (ready) begin
+        pop = 1'b1;
+        valid = !hold;
+    end
+    if (pending) spare = 1'b0;
+end
+endmodule
+"""
+        after = before.replace("if (ready)", "if (ready && !pending)")
+        self.assertEqual(extract_patch_modified_signals([("dut.sv", before)], [("dut.sv", after)]),
+                         {"dut": {"pop", "valid"}})
+        guarded = next(rec for rec in build_signal_graph([("dut.sv", after)]).assignments
+                       if rec.lhs_signals == ("pop",))
+        self.assertEqual(guarded.control_guard_path, (("if", "", "ready && ! pending"),))
+        self.assertEqual(guarded.rhs_signals, ("pending", "ready"))
+
+    def test_patch_signals_include_changed_case_selector_and_matching_arm(self) -> None:
+        before = """module dut(input logic [1:0] state, next_state, output logic a, b, fallback);
+always_comb case (state)
+    2'd0: a = 1'b1;
+    2'd1: b = 1'b1;
+    default: fallback = 1'b0;
+endcase
+endmodule
+"""
+        for old, new, signals in (
+            ("case (state)", "case (next_state)", {"a", "b", "fallback"}),
+            ("2'd0: a", "2'd2: a", {"a", "fallback"}),
+        ):
+            with self.subTest(old=old):
+                after = before.replace(old, new)
+                self.assertEqual(extract_patch_modified_signals([("dut.sv", before)], [("dut.sv", after)]),
+                                 {"dut": signals})
+
+    def test_patch_signals_include_assignment_moved_between_if_and_else(self) -> None:
+        before = """module dut(input logic en, mode, output logic q, r, unaffected);
+always_comb begin
+    if (en) begin
+        if (mode) q = 1;
+        else r = 0;
+    end
+    unaffected = mode;
+end
+endmodule
+"""
+        after = before.replace("if (mode) q = 1;\n        else r = 0;",
+                               "if (mode) r = 0;\n        else q = 1;")
+        self.assertEqual(extract_patch_modified_signals([("dut.sv", before)], [("dut.sv", after)]),
+                         {"dut": {"q", "r"}})
+
+    def test_patch_signals_ignore_comment_spacing_and_unchanged_branches(self) -> None:
+        before = """module dut(input logic a,b, output logic q,r);
+always_comb begin
+    if (a && b) q = a | b;
+    else if (b) r = a;
+end
+endmodule
+"""
+        comment = before.replace("a && b", "a/* enable */&&\n          b").replace("a | b", "a|b // data\n")
+        self.assertEqual(extract_patch_modified_signals([("dut.sv", before)], [("dut.sv", comment)]), {})
+        unrelated = comment.replace("else if (b)", "else if (a)")
+        self.assertEqual(extract_patch_modified_signals([("dut.sv", before)], [("dut.sv", unrelated)]),
+                         {"dut": {"r"}})
+
+    def test_patch_signals_follow_parameter_values_aliases_guards_and_widths(self) -> None:
+        before = """module dut #(parameter W = 4)
+    (input logic [W-1:0] payload, extra, input logic bit_in,
+     output logic [W-1:0] wide, output logic payload_bit, extra_bit, selected, below_limit, untouched);
+    localparam LIMIT = W + 1, MODE = 0, UNUSED = 100;
+    typedef logic [LIMIT-1:0] word_t;
+    word_t scratch;
+    assign scratch = '0;
+    assign wide = '0;
+    assign payload_bit = payload[0];
+    assign extra_bit = extra[0];
+    assign selected = bit_in ^ MODE;
+    assign untouched = bit_in;
+    if (MODE) assign below_limit = 1'b1;
+    else assign below_limit = (bit_in < LIMIT);
+endmodule
+"""
+        for old, new, expected in (
+            ("W = 4", "W = 8", {"scratch", "wide", "payload_bit", "extra_bit", "below_limit"}),
+            ("MODE = 0", "MODE = 1", {"selected", "below_limit"}),
+            ("UNUSED = 100", "UNUSED = 200", set()),
+        ):
+            with self.subTest(old=old):
+                actual = extract_patch_modified_signals([("dut.sv", before)], [("dut.sv", before.replace(old, new))])
+                self.assertEqual(actual, {"dut": expected} if expected else {})
+
     def test_ast_semantic_guard_handles_unseen_vendor_assertion_macros(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
