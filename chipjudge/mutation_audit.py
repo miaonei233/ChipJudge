@@ -59,7 +59,7 @@ def generate_rtl_mutants(
     filename = _relative_name(filename)
     _check_limit(max_mutants)
     if not has_pyslang():
-        raise RuntimeError("RTL mutation generation requires pyslang")
+        raise RuntimeError('RTL mutation generation requires pyslang. Run pip install "chipjudge[ast]".')
     tree, sm = _parse_syntax_tree(source_text, name=filename)
     if any(diag.isError() for diag in tree.diagnostics):
         raise ValueError(f"Cannot mutate RTL with syntax errors: {filename}")
