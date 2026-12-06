@@ -47,7 +47,7 @@ import re
 import shutil
 import subprocess
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 from .chain_structure import _analyze_rtl_ast_safety_detail, analyze_rtl_ast_safety, has_pyslang
 from .logic_checks import check_combinational_logic
@@ -165,8 +165,11 @@ def strip_verilog_comments(source: str) -> tuple[str, bool]:
     return "".join(out), in_block
 
 
-def _has_unsafe_tokens_stripped(code: str) -> bool:
-    if "`" in code or '"' in code:
+def _has_unsafe_tokens_stripped(code: str, *, allow_self_contained: bool = False) -> bool:
+    if allow_self_contained:
+        code = re.sub(r'"(?:\\.|[^"\\])*"', '""', code)
+        code = code.replace('""', "")
+    if (not allow_self_contained and chr(96) in code) or '"' in code:
         return True
     if _SIM_ONLY_KEYWORD_RE.search(code) or _SIM_DELAY_RE.search(code):
         return True
@@ -275,6 +278,7 @@ def scan_rtl_diff_safety(
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
     filename: str = "rtl.sv",
+    _allow_self_contained: bool = False,
 ) -> list[str]:
     """Inspect full-file RTL changes with stateful token + semantic ``pyslang`` AST guards.
 
@@ -337,7 +341,7 @@ def scan_rtl_diff_safety(
                     continue
                 if lineno in ast_safe_lines and not _FORBIDDEN_DIRECTIVE_RE.match(line):
                     continue
-                if _has_unsafe_tokens_stripped(line):
+                if _has_unsafe_tokens_stripped(line, allow_self_contained=_allow_self_contained):
                     violations.append(f"L{lineno + 1}: {line.strip()}")
     return violations
 
@@ -438,6 +442,7 @@ def apply_patch(
     check_rtl_safety: bool = True,
     _publish_to: Path | None = None,
     _expected_inputs: dict[str, str] | None = None,
+    _source_policy: Callable[[str], None] | None = None,
 ) -> str | None:
     """Validate and transactionally apply a candidate unified diff fail-closed.
 
@@ -538,11 +543,15 @@ def apply_patch(
                     after_text = (stage_work / name).read_text(encoding="utf-8-sig")
                 except UnicodeError:
                     return "INVALID_PATCH"
+                if _source_policy is not None:
+                    _source_policy(before_text)
+                    _source_policy(after_text)
                 file_violations = scan_rtl_diff_safety(
                     before_text,
                     after_text,
-                    include_dirs=stage_inc_dirs,
+                    include_dirs=stage_inc_dirs if _source_policy is None else (),
                     filename=name,
+                    _allow_self_contained=_source_policy is not None,
                 )
                 all_violations.extend(f"{name}:{item}" for item in file_violations)
             if all_violations:

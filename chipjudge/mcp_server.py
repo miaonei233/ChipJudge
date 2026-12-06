@@ -55,6 +55,10 @@ _TOOLS = {
 _FILENAME = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:v|sv)")
 
 
+class _MissingAst(RuntimeError):
+    pass
+
+
 class _RpcError(Exception):
     def __init__(self, code: int, message: str) -> None:
         super().__init__(message)
@@ -95,20 +99,32 @@ def _validate_arguments(name: str, args: Any) -> dict[str, Any]:
     return args
 
 
-def _require_preprocessed(text: str) -> None:
-    # Prevent parser directives from consulting files outside the supplied data.
-    if chr(96) in text:
-        raise _RpcError(-32602, "MCP accepts preprocessed RTL and patches without backtick directives")
+_SAFE_DIRECTIVES = {
+    "timescale", "default_nettype", "resetall", "celldefine", "endcelldefine",
+    "define", "undef", "ifdef", "ifndef", "elsif", "else", "endif",
+}
+_NON_CODE = re.compile(r'//[^\r\n]*|/\*[\s\S]*?(?:\*/|\Z)|"(?:\\[\s\S]|[^"\\])*"')
+_PREPROCESSOR_TOKEN = re.compile(r"\x60\s*([A-Za-z_][A-Za-z0-9_$]*)?")
+
+
+def _require_safe_directives(text: str) -> None:
+    """Allow self-contained preprocessing while excluding external directives."""
+    for source in (text, re.sub(r"\\\r?\n", "", text)):
+        code = _NON_CODE.sub(" ", source)
+        defined = set(re.findall(r"\x60\s*define\s+([A-Za-z_][A-Za-z0-9_$]*)", code))
+        for token in _PREPROCESSOR_TOKEN.finditer(code):
+            word = token.group(1)
+            if (word in {"include", "line", "pragma", "begin_keywords", "end_keywords"}
+                    or word not in _SAFE_DIRECTIVES | defined):
+                raise _RpcError(-32602, "Disallowed or unresolved Verilog preprocessor directive")
 
 
 def _public_audit(name: str, args: dict[str, Any]) -> dict[str, Any]:
     sources = args["rtl_sources"]
     for text in sources.values():
-        _require_preprocessed(text)
-    if "patch" in args:
-        _require_preprocessed(args["patch"])
+        _require_safe_directives(text)
     if not has_pyslang():
-        raise RuntimeError("Public RTL auditing requires pyslang")
+        raise _MissingAst
 
     with TemporaryDirectory(prefix="chipjudge-mcp-") as folder:
         root = Path(folder)
@@ -134,6 +150,7 @@ def _public_audit(name: str, args: dict[str, Any]) -> dict[str, Any]:
         rca, graph, chain, schema_error = _evaluate_rca(answer, None, cfg)
         guard, patch_verdict, alignment = _evaluate_patch(
             patch, cfg, guard_only=True, graph=graph, validated_chain=chain, require_valid_syntax=True,
+            source_policy=_require_safe_directives,
         )
         guard.pop("issues", None)  # Internal tool logs can contain scratch paths.
         return _compute_unified_verdict(
@@ -152,10 +169,16 @@ def _call_tool(params: dict[str, Any]) -> dict[str, Any]:
         if name == "chipjudge_rank":
             result = rank_candidates(_extract_ranker_candidates(args["candidates"], "public"))
         elif name == "chipjudge_list_mutants":
-            _require_preprocessed(args["source_text"])
+            _require_safe_directives(args["source_text"])
+            if not has_pyslang():
+                raise _MissingAst
             result = {"mutants": generate_rtl_mutants(**args)}
         else:
             result = _public_audit(name, args)
+    except _MissingAst:
+        return {"isError": True, "content": [
+            {"type": "text", "text": 'AST support requires pyslang. Run pip install "chipjudge[ast]".'},
+        ]}
     except RuntimeError:
         return {"isError": True, "content": [{"type": "text", "text": "A required audit tool could not run."}]}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):

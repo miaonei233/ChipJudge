@@ -157,3 +157,42 @@ class McpServerTests(unittest.TestCase):
                                                 rtl_sources={"dut.sv": SOURCE}, patch=patch)])[-1])
         self.assertEqual(result["patch_guard"]["status"], "BLOCKED")
         self.assertEqual(result["patch_guard"]["error"], "RTL_SYNTAX_ERROR")
+
+
+    @unittest.skipUnless(has_pyslang(), "pyslang is required for public audits")
+    def test_self_contained_directives_and_macros_work_in_rtl_and_patches(self):
+        tick = chr(96)
+        source = (f"{tick}timescale 1ns/1ps\n{tick}default_nettype none\n{tick}define LOCAL b\n"
+                  + SOURCE.replace("a & b", f"a & {tick}LOCAL").replace(
+                      "  assign", f'  localparam string L = "{tick}include inert";\n'
+                                f'  // {tick}include "commented.svh"\n  assign'))
+        chain = {**CHAIN, "faulty_driver": {**CHAIN["faulty_driver"], "line_start": 7, "line_end": 7}}
+        fixed = source.replace(f"a & {tick}LOCAL", f"a ^ {tick}LOCAL") + f"{tick}resetall\n"
+        patch = "".join(unified_diff(source.splitlines(keepends=True), fixed.splitlines(keepends=True),
+                                     fromfile="a/dut.sv", tofile="b/dut.sv"))
+        responses = _memory([*START,
+                             _call("verify_rca", 2, rtl_sources={"dut.sv": source}, causal_chain=chain, waveform_vcd=VCD),
+                             _call("audit_public", 3, rtl_sources={"dut.sv": source}, causal_chain=chain,
+                                   waveform_vcd=VCD, patch=patch),
+                             _call("list_mutants", 4, source_text=source)])
+        rca, audit, mutants = map(_result, responses[1:])
+        self.assertTrue(rca["verdicts"]["rca"]["dynamic_verified"], rca)
+        self.assertEqual(audit["evidence_level"], "L3_CAUSALLY_PROVEN", audit)
+        self.assertEqual(audit["patch_guard"]["status"], "PASSED")
+        self.assertEqual(mutants["mutants"][0]["after"], "|")
+
+    def test_external_directives_are_rejected_in_original_and_patched_rtl(self):
+        tick = chr(96)
+        for directive in ("include", " include", "/**/include", "line", "pragma"):
+            with self.subTest(directive=directive):
+                prefix = f'{tick}{directive} "unavailable.svh"\n'
+                response = _memory([*START, _call("list_mutants", 2, source_text=prefix + SOURCE)])[-1]
+                self.assertEqual(response["error"]["code"], -32602)
+        if has_pyslang():
+            source = f'/* {tick}include "unavailable.svh" */\n' + SOURCE
+            patched = source.replace("/* ", "").replace(" */", "")
+            patch = "".join(unified_diff(source.splitlines(keepends=True), patched.splitlines(keepends=True),
+                                         fromfile="a/dut.sv", tofile="b/dut.sv"))
+            response = _memory([*START, _call("judge_patch_guard", 2,
+                                             rtl_sources={"dut.sv": source}, patch=patch)])[-1]
+            self.assertEqual(response["error"]["code"], -32602)

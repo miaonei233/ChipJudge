@@ -36,7 +36,7 @@ import shutil
 import sys
 from tempfile import TemporaryDirectory
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from .chain_schema import validate_causal_chain
 from .chain_structure import (
@@ -484,6 +484,7 @@ def _evaluate_patch(
     work_out: Path | None = None,
     yosys_skip: bool = False,
     require_valid_syntax: bool = False,
+    source_policy: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Run AST+text anti-cheat guard, optional signal alignment, and optional simulation."""
     if patch_path is None:
@@ -508,9 +509,9 @@ def _evaluate_patch(
         stage = Path(tmp) / "work"
         shutil.copytree(rtl_dir, stage)
         log_path = Path(tmp) / "patch.log"
-        err = apply_patch(stage, patch_path, allowed, log_path)
+        err = apply_patch(stage, patch_path, allowed, log_path, _source_policy=source_policy)
         if err is not None:
-            log_text = log_path.read_text(encoding="utf-8", errors="replace").strip()
+            log_text = log_path.read_text(encoding="utf-8", errors="replace").strip() if log_path.is_file() else ""
             issues = [line.strip() for line in log_text.splitlines() if line.strip()][:10]
             return (
                 {"status": "BLOCKED", "error": err, "issues": issues},
