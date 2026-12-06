@@ -348,6 +348,29 @@ class SignalEdge:
     cross_module: bool = False
 
 
+@dataclass(frozen=True)
+class _PortConnection:
+    name: str | None  # None denotes wildcard; "" denotes a positional port.
+    signals: frozenset[str]
+    writable_signals: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _InstanceConnections:
+    """An instance and the parent signals on its explicit ports."""
+
+    parent_mod: str
+    inst_name: str
+    child_mod: str
+    connections: tuple[_PortConnection, ...]
+    line_start: int
+    line_end: int
+
+    @property
+    def connected_signals(self) -> frozenset[str]:
+        return frozenset(signal for port in self.connections for signal in port.signals)
+
+
 @dataclass
 class SignalDependencyGraph:
     """Static signal dependency graph built from one or more RTL source files."""
@@ -360,6 +383,7 @@ class SignalDependencyGraph:
     rev_adj: dict[tuple[str, str], list[SignalEdge]] = field(default_factory=lambda: defaultdict(list))
     instances: list[tuple[str, str, str]] = field(default_factory=list)  # (parent_mod, inst_name, child_mod)
     declared_signals: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
+    opaque_instances: list[_InstanceConnections] = field(default_factory=list)
 
     def add_edge(self, edge: SignalEdge) -> None:
         if edge.src == edge.dst and edge.edge_kind == "combinational":
@@ -485,13 +509,29 @@ def _extract_module_name(mod_node: Any) -> str | None:
     return None
 
 
+def _port_writable_signals(expr: Any) -> set[str]:
+    """Collect signals that an unknown output port could legally drive."""
+    kind = getattr(expr, "kind", None)
+    # pyslang wraps port arguments in the property and sequence expression nodes.
+    if kind in (SyntaxKind.SimplePropertyExpr, SyntaxKind.SimpleSequenceExpr,
+                SyntaxKind.ConcatenationExpression, SyntaxKind.ParenthesizedExpression):
+        return {signal for child in _children(expr) for signal in _port_writable_signals(child)}
+    if kind in (SyntaxKind.IdentifierName, SyntaxKind.IdentifierSelectName,
+                SyntaxKind.ScopedName, SyntaxKind.MemberAccessExpression,
+                SyntaxKind.ElementSelectExpression):
+        signals: set[str] = set()
+        _collect_lhs_and_index_reads(expr, signals, set())
+        return signals
+    return set()
+
+
 def _collect_assignments_and_insts(
     mod_node: Any,
     module_name: str,
     source_name: str,
     sm: Any,
     graph: SignalDependencyGraph,
-    pending_insts: list[tuple[str, str, str, list[tuple[str | None, set[str]]], int, int]],
+    pending_insts: list[_InstanceConnections],
 ) -> None:
     """Walk a module AST to collect assignments, control guards, and child instantiations."""
 
@@ -573,30 +613,34 @@ def _collect_assignments_and_insts(
             return
         if kind == SyntaxKind.HierarchyInstantiation:
             child_type = _token_text(getattr(node, "type", None))
-            line_start, line_end = _source_line_span(sm, node)
-            insts = getattr(node, "instances", None)
-            for inst in _children(insts) if insts is not None else ():
-                if getattr(inst, "kind", None) != SyntaxKind.HierarchicalInstance:
-                    continue
+            insts = [
+                inst for inst in _children(getattr(node, "instances", None))
+                if getattr(inst, "kind", None) == SyntaxKind.HierarchicalInstance
+            ]
+            for inst in insts:
+                line_start, line_end = _source_line_span(sm, node if len(insts) == 1 else inst)
                 decl = getattr(inst, "decl", None)
                 inst_name = _token_text(getattr(decl, "name", None)) if decl is not None else ""
-                conns: list[tuple[str | None, set[str]]] = []
+                conns: list[_PortConnection] = []
                 for conn in _children(getattr(inst, "connections", None)):
                     ckind = getattr(conn, "kind", None)
-                    if ckind == SyntaxKind.NamedPortConnection:
+                    if ckind == SyntaxKind.WildcardPortConnection:
+                        conns.append(_PortConnection(None, frozenset(), frozenset()))
+                    elif ckind in (SyntaxKind.NamedPortConnection, SyntaxKind.OrderedPortConnection):
                         port_name = _token_text(getattr(conn, "name", None))
                         expr = getattr(conn, "expr", None)
                         sigs: set[str] = set()
+                        writable = _port_writable_signals(expr)
                         if expr is not None:
                             _collect_read_signals(expr, sigs)
-                        elif port_name:
+                        elif port_name and not getattr(conn, "openParen", None):
                             sigs.add(port_name)
-                        if port_name:
-                            conns.append((port_name, sigs))
-                    elif ckind == SyntaxKind.WildcardPortConnection:
-                        conns.append((None, set()))
+                            writable.add(port_name)
+                        conns.append(_PortConnection(port_name, frozenset(sigs), frozenset(writable)))
                 if child_type:
-                    pending_insts.append((module_name, inst_name or child_type, child_type, conns, line_start, line_end))
+                    pending_insts.append(_InstanceConnections(
+                        module_name, inst_name or child_type, child_type, tuple(conns), line_start, line_end,
+                    ))
             return
         if node is None:
             return
@@ -620,7 +664,7 @@ def build_signal_graph(
         raise RuntimeError("pyslang is not installed in the current Python environment")
 
     graph = SignalDependencyGraph()
-    pending_insts: list[tuple[str, str, str, list[tuple[str | None, set[str]]], int, int]] = []
+    pending_insts: list[_InstanceConnections] = []
 
     for entry in rtl_sources:
         if isinstance(entry, tuple):
@@ -651,15 +695,21 @@ def build_signal_graph(
         visit_modules(tree.root)
 
     # Wire cross-module port edges now that all module port tables are populated.
-    for parent_mod, inst_name, child_mod, conns, line_start, line_end in pending_insts:
-        graph.instances.append((parent_mod, inst_name, child_mod))
-        child_ports = graph.modules.get(child_mod)
+    for instance in pending_insts:
+        parent_mod, child_mod = instance.parent_mod, instance.child_mod
+        graph.instances.append((parent_mod, instance.inst_name, child_mod))
+        if child_mod not in graph.modules:
+            graph.opaque_instances.append(instance)
+            graph.declared_signals[parent_mod].update(instance.connected_signals)
+            continue
+        child_ports = graph.modules[child_mod]
         if not child_ports:
             continue
         parent_src = graph.module_sources.get(parent_mod, "")
         wired_ports: set[str] = set()
         has_wildcard = False
-        for port_name, sigs in conns:
+        for connection in instance.connections:
+            port_name = connection.name
             if port_name is None:
                 has_wildcard = True
                 continue
@@ -667,15 +717,15 @@ def build_signal_graph(
             direction = child_ports.get(port_name)
             if direction is None:
                 continue
-            for psig in sigs:
+            for psig in sorted(connection.signals):
                 if direction in ("input", "inout"):
                     graph.add_edge(SignalEdge(
                         src=(parent_mod, psig),
                         dst=(child_mod, port_name),
                         edge_kind="combinational",
                         source=parent_src,
-                        line_start=line_start,
-                        line_end=line_end,
+                        line_start=instance.line_start,
+                        line_end=instance.line_end,
                         cross_module=True,
                     ))
                 if direction in ("output", "inout"):
@@ -684,8 +734,8 @@ def build_signal_graph(
                         dst=(parent_mod, psig),
                         edge_kind="combinational",
                         source=parent_src,
-                        line_start=line_start,
-                        line_end=line_end,
+                        line_start=instance.line_start,
+                        line_end=instance.line_end,
                         cross_module=True,
                     ))
         if has_wildcard:
@@ -698,8 +748,8 @@ def build_signal_graph(
                         dst=(child_mod, port_name),
                         edge_kind="combinational",
                         source=parent_src,
-                        line_start=line_start,
-                        line_end=line_end,
+                        line_start=instance.line_start,
+                        line_end=instance.line_end,
                         cross_module=True,
                     ))
                 if direction in ("output", "inout"):
@@ -708,8 +758,8 @@ def build_signal_graph(
                         dst=(parent_mod, port_name),
                         edge_kind="combinational",
                         source=parent_src,
-                        line_start=line_start,
-                        line_end=line_end,
+                        line_start=instance.line_start,
+                        line_end=instance.line_end,
                         cross_module=True,
                     ))
 
@@ -794,6 +844,20 @@ def verify_driver_ownership(
                 for r in writers
             ],
         }
+    opaque_matches = [
+        instance for instance in graph.opaque_instances
+        if (mod is None or instance.parent_mod == mod)
+        and _source_matches(graph.module_sources[instance.parent_mod], src)
+        and instance.line_start <= lstart <= lend <= instance.line_end
+        and any(_signal_matches(signal, bare_sig)
+                for port in instance.connections for signal in port.writable_signals)
+    ]
+    if opaque_matches:
+        return {
+            "status": "UNVERIFIED_STRUCTURE",
+            "reason": "DRIVER_IN_OPAQUE_SUBMODULE",
+            "opaque_modules": sorted({instance.child_mod for instance in opaque_matches}),
+        }
     readers = [
         rec for rec in overlapping
         if any(_signal_matches(rhs, bare_sig) for rhs in rec.rhs_signals)
@@ -872,6 +936,46 @@ def _find_reachability(
     }
 
 
+def _reachable_nodes(
+    graph: SignalDependencyGraph, nodes: Sequence[tuple[str, str]], *, reverse: bool = False,
+) -> set[tuple[str, str]]:
+    adjacency = graph.rev_adj if reverse else graph.adj
+    visited = set(nodes)
+    queue = deque(nodes)
+    while queue:
+        node = queue.popleft()
+        for edge in adjacency.get(node, ()):
+            neighbor = edge.src if reverse else edge.dst
+            if neighbor not in visited:
+                visited.add(neighbor)
+                queue.append(neighbor)
+    return visited
+
+
+def _opaque_hop_modules(
+    graph: SignalDependencyGraph, src_nodes: Sequence[tuple[str, str]], dst_nodes: Sequence[tuple[str, str]],
+) -> list[str]:
+    if not graph.opaque_instances:
+        return []
+    upstream = _reachable_nodes(graph, src_nodes)
+    downstream = _reachable_nodes(graph, dst_nodes, reverse=True)
+    modules: set[str] = set()
+    for instance in graph.opaque_instances:
+        parent = instance.parent_mod
+        entry_ports = {
+            idx for idx, port in enumerate(instance.connections)
+            if any((parent, signal) in upstream for signal in port.signals)
+        }
+        # Unknown directions permit a possible crossing between distinct ports.
+        # A single expression or two unrelated instances cannot bridge a hop.
+        if entry_ports and any(
+            (entry_ports - {idx}) and any((parent, signal) in downstream for signal in port.writable_signals)
+            for idx, port in enumerate(instance.connections)
+        ):
+            modules.add(instance.child_mod)
+    return sorted(modules)
+
+
 def verify_hop(graph: SignalDependencyGraph, hop: dict[str, Any]) -> dict[str, Any]:
     """Verify structural connectivity and combinational/sequential edge kind for one hop."""
     src_nodes = graph.resolve_nodes(hop["from_signal"], module=hop.get("from_module"))
@@ -891,6 +995,13 @@ def verify_hop(graph: SignalDependencyGraph, hop: dict[str, Any]) -> dict[str, A
 
     reach = _find_reachability(graph, src_nodes, dst_nodes)
     if not reach["reachable"]:
+        opaque_modules = _opaque_hop_modules(graph, src_nodes, dst_nodes)
+        if opaque_modules:
+            return {
+                "status": "UNVERIFIED_STRUCTURE",
+                "reason": "UNVERIFIED_OPAQUE_SUBMODULE",
+                "opaque_modules": opaque_modules,
+            }
         return {
             "status": "CONTRADICTED",
             "reason": "DISCONNECTED_CAUSE_HOP",

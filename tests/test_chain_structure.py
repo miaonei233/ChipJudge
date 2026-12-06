@@ -14,6 +14,9 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+from difflib import unified_diff
+from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -32,6 +35,7 @@ from chipjudge import (
     verify_hop,
     verify_patch_signal_alignment,
 )
+from chipjudge.cli import main as cli_main
 from chipjudge.sim_runner import _parse_verilator_classes, simulate
 
 
@@ -51,6 +55,21 @@ module dut(
   end
   assign out_sig = q_reg;
   assign noise_out = ~noise_in;
+endmodule
+"""
+
+
+OPAQUE_RTL = """\
+module dut(input logic src, noise, output logic dst, noise_out);
+  logic feed, result, unused;
+  assign feed = src;
+  missing_ip black_box (
+    .a(feed),
+    .b(result)
+  );
+  missing_ip unrelated (.a(noise), .b(unused));
+  assign dst = result;
+  assign noise_out = noise;
 endmodule
 """
 
@@ -138,6 +157,105 @@ class Engine1AstStructureTests(unittest.TestCase):
         comb_as_seq = verify_hop(graph, {"from_signal": "d", "to_signal": "mid", "edge_kind": "sequential"})
         self.assertEqual(comb_as_seq["status"], "CONTRADICTED")
         self.assertEqual(comb_as_seq["reason"], "EDGE_KIND_MISMATCH_COMB_AS_SEQ")
+
+    def test_opaque_hop_is_unverified_in_structure_single_and_cli_audit(self) -> None:
+        chain = {
+            "faulty_driver": {"source": "dut.sv", "line_start": 3, "line_end": 3, "driven_signal": "feed"},
+            "hops": [{"from_signal": "src", "to_signal": "dst", "edge_kind": "combinational"}],
+            "violation": {"signal": "dst", "actual": 0, "expected": 1},
+        }
+        graph = build_signal_graph([("dut.sv", OPAQUE_RTL)])
+        result = verify_causal_chain_structure(graph, validate_causal_chain(chain))
+        self.assertEqual(result["status"], "UNVERIFIED_STRUCTURE")
+        self.assertEqual(result["reason"], "UNVERIFIED_OPAQUE_SUBMODULE")
+        self.assertEqual(result["failed_hop_index"], 0)
+        self.assertEqual(result["hop_checks"][0]["opaque_modules"], ["missing_ip"])
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            rtl = bundle / "dut.sv"
+            rtl.write_bytes(OPAQUE_RTL.encode("utf-8"))
+            answer = {
+                "schema_version": 2,
+                "root_cause": "A result may depend on the feed signal through the unresolved instance",
+                "causal_chain": chain,
+                "evidence": [{"kind": "rtl", "source": "dut.sv",
+                              "locator": {"line_start": 3, "line_end": 3},
+                              "expected_text": "assign feed = src;"}],
+                "claims": [{"id": "c1", "claim_type": "root_cause",
+                            "statement": "Possible black-box dependency", "evidence_refs": [1]}],
+            }
+            answer_path = bundle / "answer.json"
+            answer_path.write_text(json.dumps(answer), encoding="utf-8")
+            (bundle / "manifest.json").write_text(json.dumps({
+                "schema_version": 0, "run_id": "opaque-test", "public_input_sha256": hashes(bundle),
+            }), encoding="utf-8")
+            verdict = judge_single(bundle=bundle)
+            self.assertEqual(verdict["verdicts"]["rca"]["status"], "INSUFFICIENT_EVIDENCE")
+            self.assertEqual(verdict["evidence_level"], "L1_OBSERVATION_ONLY")
+
+            patch = root / "candidate.patch"
+            fixed = OPAQUE_RTL.replace("assign feed = src;", "assign feed = ~src;")
+            patch.write_bytes("".join(unified_diff(
+                OPAQUE_RTL.splitlines(keepends=True), fixed.splitlines(keepends=True),
+                fromfile="a/dut.sv", tofile="b/dut.sv",
+            )).encode("utf-8"))
+            for extra in ([], ["--patch", str(patch), "--allowed", "dut.sv", "--guard-only"]):
+                with self.subTest(with_patch=bool(extra)), redirect_stdout(StringIO()) as stdout:
+                    code = cli_main(["audit", "--answer", str(answer_path),
+                                     "--rtl-dir", str(bundle), "--rtl", str(rtl), *extra])
+                payload = json.loads(stdout.getvalue())
+                self.assertEqual(code, 3, payload)
+                self.assertEqual(payload["evidence_level"], "L1_OBSERVATION_ONLY")
+                self.assertEqual(payload["verdicts"]["rca"]["status"], "INSUFFICIENT_EVIDENCE")
+                self.assertEqual(payload["verdicts"]["rca"]["reason"], "UNVERIFIED_OPAQUE_SUBMODULE")
+
+    def test_unrelated_opaque_boundaries_keep_disconnected_hops_contradicted(self) -> None:
+        graph = build_signal_graph([("dut.sv", OPAQUE_RTL)])
+        for source, target in (("src", "noise_out"), ("noise", "dst")):
+            with self.subTest(source=source, target=target):
+                result = verify_hop(graph, {
+                    "from_signal": source, "to_signal": target, "edge_kind": "combinational",
+                })
+                self.assertEqual(result["status"], "CONTRADICTED")
+                self.assertEqual(result["reason"], "DISCONNECTED_CAUSE_HOP")
+
+    def test_driver_anchor_on_opaque_instance_is_unverified(self) -> None:
+        graph = build_signal_graph([("dut.sv", OPAQUE_RTL)])
+        instance = graph.opaque_instances[0]
+        self.assertEqual((instance.parent_mod, instance.inst_name, instance.child_mod),
+                         ("dut", "black_box", "missing_ip"))
+        self.assertEqual(instance.connected_signals, {"feed", "result"})
+        self.assertEqual((instance.line_start, instance.line_end), (4, 7))
+        driver = {"source": "dut.sv", "line_start": 6, "line_end": 6, "driven_signal": "result"}
+        result = verify_driver_ownership(graph, driver)
+        self.assertEqual(result["status"], "UNVERIFIED_STRUCTURE")
+        self.assertEqual(result["reason"], "DRIVER_IN_OPAQUE_SUBMODULE")
+        chain_result = verify_causal_chain_structure(graph, {"faulty_driver": driver})
+        self.assertEqual(chain_result["status"], result["status"])
+        self.assertEqual(chain_result["reason"], result["reason"])
+        self.assertIsNone(chain_result["failed_hop_index"])
+        for wrong_anchor in ({"line_start": 3}, {"source": "other.sv"}, {"driven_signal": "noise"}):
+            with self.subTest(wrong_anchor=wrong_anchor):
+                self.assertEqual(verify_driver_ownership(graph, {**driver, **wrong_anchor})["status"],
+                                 "CONTRADICTED")
+        explicit = verify_driver_ownership(graph, {**driver, "line_start": 3, "line_end": 3,
+                                                  "driven_signal": "feed"})
+        self.assertEqual(explicit["status"], "SUPPORTED")
+
+    def test_opaque_positional_ports_are_recorded_but_open_ports_are_not(self) -> None:
+        graph = build_signal_graph([("dut.sv", """\
+module dut(input logic a, input logic spare, output logic y);
+  missing_ip positional(a, y);
+  missing_ip partial(.spare(), .out(y));
+endmodule
+""")])
+        def hop(source):
+            return verify_hop(graph, {"from_signal": source, "to_signal": "y", "edge_kind": "combinational"})
+        self.assertEqual(hop("a")["reason"], "UNVERIFIED_OPAQUE_SUBMODULE")
+        self.assertEqual(hop("spare")["reason"], "DISCONNECTED_CAUSE_HOP")
 
     def test_cross_module_port_fanin_cone_across_two_files(self) -> None:
         child_sv = """\

@@ -575,6 +575,8 @@ def _compute_unified_verdict(
         cons = {"status": "CONSISTENT", "reason": signal_alignment.get("reason") or "PATCH_AND_RCA_ALIGNED"}
     elif patch_ok and rca_bad:
         cons = {"status": "CONFLICT", "reason": "PASSING_PATCH_WITH_CONTRADICTED_RCA"}
+    elif patch_ok and (rca_verdict.get("chain_structure") or {}).get("status") == "UNVERIFIED_STRUCTURE":
+        cons = {"status": "UNVERIFIED", "reason": "INCOMPLETE_VERDICT"}
     elif p_st in {"FAIL", "BLOCKED"} and rca_ok:
         cons = {"status": "CONFLICT", "reason": "FAILING_PATCH_WITH_SUPPORTED_RCA"}
     else:

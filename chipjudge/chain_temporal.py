@@ -790,6 +790,34 @@ def verify_causal_chain_temporal(
                 }
             hop_rec["to_replayed"] = {"path": wpath, "time_ns": float(tt), "observed": obs}
 
+        if edge_kind == "sequential" and "from_replayed" in hop_rec and "to_replayed" in hop_rec:
+            from_value = hop_rec["from_replayed"]["observed"].lower()
+            to_replayed = hop_rec["to_replayed"]
+            to_value = to_replayed["observed"].lower()
+            to_unknown = to_value.count("x") + to_value.count("z")
+            if to_unknown and ("x" in from_value or "z" in from_value):
+                to_before = backend.value_at(to_replayed["path"], ft)
+                if to_before is None:
+                    return {
+                        "status": "INSUFFICIENT_EVIDENCE",
+                        "reason": "HOP_TIME_OUT_OF_WAVEFORM_BOUNDS",
+                        "detail": f"hop[{idx}] destination has no baseline at {ft}ns",
+                        "failed_hop_index": idx,
+                        "replayed_points": replayed_points,
+                        "hop_results": hop_results,
+                    }
+                before = to_before.lower()
+                if before.count("x") + before.count("z") >= to_unknown:
+                    return {
+                        "status": "CONTRADICTED",
+                        "reason": "PREEXISTING_X_NOT_CAUSED_BY_HOP",
+                        "detail": f"hop[{idx}] destination already had at least as many unknown bits at {ft}ns",
+                        "failed_hop_index": idx,
+                        "replayed_points": replayed_points,
+                        "hop_results": hop_results,
+                    }
+                hop_rec["x_propagation_verified"] = True
+
         hop_results.append(hop_rec)
         if tt is not None:
             prev_to_t = tt
