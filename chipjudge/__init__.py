@@ -40,6 +40,7 @@ from .chain_temporal import (
     verify_causal_chain_temporal,
 )
 from .doctor import diagnose_environment
+from .filelist import parse_filelist
 from .fsdb_adapter import FsdbSliceWaveformBackend
 from .mutation_audit import audit_testbench, generate_rtl_mutants, make_simulation_runner
 from .patch_judge import (
@@ -115,6 +116,7 @@ __all__ = [
     "load_task_config",
     "make_simulation_runner",
     "open_waveform",
+    "parse_filelist",
     "rank_candidates",
     "rate",
     "read_provenance",

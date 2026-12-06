@@ -54,13 +54,14 @@ def _check_limit(max_mutants: int) -> None:
 
 def generate_rtl_mutants(
     source_text: str, *, filename: str = "rtl.sv", max_mutants: int = 12,
+    include_dirs: Sequence[str | Path] = (), defines: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     """Select syntax-valid, single-site variants in source order."""
     filename = _relative_name(filename)
     _check_limit(max_mutants)
     if not has_pyslang():
         raise RuntimeError('RTL mutation generation requires pyslang. Run pip install "chipjudge[ast]".')
-    tree, sm = _parse_syntax_tree(source_text, name=filename)
+    tree, sm = _parse_syntax_tree(source_text, name=filename, include_dirs=include_dirs, defines=defines)
     if any(diag.isError() for diag in tree.diagnostics):
         raise ValueError(f"Cannot mutate RTL with syntax errors: {filename}")
 
@@ -135,7 +136,7 @@ def generate_rtl_mutants(
     for (line, _column, kind), (start, end, after) in sorted(candidates.items()):
         before = source[start:end].decode("utf-8")
         mutated = (source[:start] + after.encode() + source[end:]).decode("utf-8")
-        parsed, _mutant_sm = _parse_syntax_tree(mutated, name=filename)
+        parsed, _mutant_sm = _parse_syntax_tree(mutated, name=filename, include_dirs=include_dirs, defines=defines)
         if any(diag.isError() for diag in parsed.diagnostics):
             continue
         diff_lines = unified_diff(source_text.splitlines(keepends=True), mutated.splitlines(keepends=True),
@@ -167,7 +168,10 @@ def _source_texts(rtl_sources: Mapping[str, str] | Sequence[tuple[str, str] | st
     return sources
 
 
-def _select_mutants(sources: Mapping[str, str], targets: Sequence[str] | None, limit: int) -> list[dict[str, Any]]:
+def _select_mutants(
+    sources: Mapping[str, str], targets: Sequence[str] | None, limit: int, *,
+    include_dirs: Sequence[str | Path] = (), defines: Sequence[str] = (),
+) -> list[dict[str, Any]]:
     _check_limit(limit)
     names = set(sources) if targets is None else {_relative_name(name) for name in targets}
     if not names <= sources.keys():
@@ -176,7 +180,10 @@ def _select_mutants(sources: Mapping[str, str], targets: Sequence[str] | None, l
     for name in sorted(names):
         if len(mutants) >= limit:
             break
-        for mutant in generate_rtl_mutants(sources[name], filename=name, max_mutants=limit - len(mutants)):
+        for mutant in generate_rtl_mutants(
+            sources[name], filename=name, max_mutants=limit - len(mutants),
+            include_dirs=include_dirs, defines=defines,
+        ):
             mutant["mutant_id"] = f"M{len(mutants) + 1:03d}"
             mutants.append(mutant)
     return mutants
@@ -189,6 +196,8 @@ def audit_testbench(
     target_files: Sequence[str] | None = None,
     max_mutants: int = 12,
     min_kill_rate: float = 0.8,
+    include_dirs: Sequence[str | Path] = (),
+    defines: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Run a pristine baseline and one fresh workspace per variant."""
     _check_limit(max_mutants)
@@ -219,7 +228,7 @@ def audit_testbench(
     }
     if baseline["status"] != "PASS":
         return result
-    for mutant in _select_mutants(sources, target_files, max_mutants):
+    for mutant in _select_mutants(sources, target_files, max_mutants, include_dirs=include_dirs, defines=defines):
         outcome = run(mutant)
         classification = _RUNNER_OUTCOMES[outcome["status"]]
         counts[classification] += 1

@@ -443,6 +443,8 @@ def apply_patch(
     _publish_to: Path | None = None,
     _expected_inputs: dict[str, str] | None = None,
     _source_policy: Callable[[str], None] | None = None,
+    _include_dirs: Sequence[str | Path] = (),
+    _defines: Sequence[str] = (),
 ) -> str | None:
     """Validate and transactionally apply a candidate unified diff fail-closed.
 
@@ -549,7 +551,8 @@ def apply_patch(
                 file_violations = scan_rtl_diff_safety(
                     before_text,
                     after_text,
-                    include_dirs=stage_inc_dirs if _source_policy is None else (),
+                    include_dirs=[*stage_inc_dirs, *_include_dirs] if _source_policy is None else _include_dirs,
+                    defines=_defines,
                     filename=name,
                     _allow_self_contained=_source_policy is not None,
                 )

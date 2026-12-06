@@ -34,6 +34,7 @@ import argparse
 from contextlib import ExitStack
 import hashlib
 import json
+from os.path import commonpath
 from pathlib import Path
 import shutil
 import sys
@@ -52,6 +53,7 @@ from .chain_structure import (
 )
 from .chain_temporal import open_waveform, verify_causal_chain_temporal
 from .doctor import diagnose_environment, format_doctor
+from .filelist import parse_filelist
 from .fsdb_adapter import FsdbSliceWaveformBackend
 from .mutation_audit import _select_mutants, _source_texts, audit_testbench, make_simulation_runner
 from .patch_judge import apply_patch, hashes
@@ -91,8 +93,49 @@ def _resolve_path_list(base_dir: Path, raw: Any) -> list[Path]:
     return [_resolve_rel(base_dir, item) for item in items if item is not None]  # type: ignore[misc]
 
 
+def _add_filelists(cfg: dict[str, Any], lists: Sequence[Path]) -> None:
+    for path in lists:
+        parsed = parse_filelist(path)
+        for key, values in parsed.items():
+            cfg[key].extend(values)
+    if cfg["filelists"]:
+        for key in ("rtl", "include_dirs", "defines", "filelists"):
+            values = cfg[key]
+            if key in {"rtl", "include_dirs"}:
+                values = [path.resolve() for path in values]
+            cfg[key] = list(dict.fromkeys(values))
+        for path in cfg["rtl"]:
+            if not path.is_file():
+                raise ValueError(f"RTL source not found: {path}")
+        for path in cfg["include_dirs"]:
+            if not path.is_dir():
+                raise ValueError(f"Include directory not found: {path}")
+
+
+def _filelist_patch_root(cfg: dict[str, Any]) -> None:
+    if cfg.get("filelists") and cfg["rtl"] and cfg["rtl_dir"] is None:
+        try:
+            cfg["rtl_dir"] = Path(commonpath([p.parent for p in cfg["rtl"]]))
+            cfg["inferred_rtl_dir"] = True
+        except ValueError:
+            # Sources on separate drives are still usable for RCA.
+            pass
+
+
+def _default_allowed_rtl(cfg: dict[str, Any]) -> list[str]:
+    root = cfg["rtl_dir"]
+    return [
+        p.relative_to(root).as_posix() if cfg["filelists"] and root and p.is_relative_to(root) else p.name
+        for p in cfg["rtl"]
+    ]
+
+
 def load_task_config(path: str | Path) -> dict[str, Any]:
     """Load a portable ``task.json`` configuration and resolve relative paths."""
+    return _load_task_config(path, fill_defaults=True)
+
+
+def _load_task_config(path: str | Path, *, fill_defaults: bool) -> dict[str, Any]:
     cfg_path = Path(path).resolve()
     if not cfg_path.is_file():
         raise FileNotFoundError(f"Task config not found: {cfg_path}")
@@ -129,14 +172,19 @@ def load_task_config(path: str | Path) -> dict[str, Any]:
     allowed_rtl = list(raw.get("allowed_rtl") or [])
     if not allowed_rtl and spec_obj and spec_obj.get("allowed_rtl"):
         allowed_rtl = list(spec_obj["allowed_rtl"])
-    if not allowed_rtl and rtl_files:
-        allowed_rtl = [f.name for f in rtl_files]
+    list_entries = raw.get("filelist")
+    if list_entries is not None and not (
+        isinstance(list_entries, str) and list_entries
+        or isinstance(list_entries, list) and all(isinstance(item, str) and item for item in list_entries)
+    ):
+        raise ValueError("task.json filelist must be a path or a list of paths")
 
-    return {
+    cfg = {
         "task_id": str(raw.get("task_id") or cfg_path.stem),
         "base_dir": base,
         "rtl_dir": rtl_dir,
         "rtl": rtl_files,
+        "filelists": [],
         "include_dirs": include_dirs,
         "defines": list(raw.get("defines") or []),
         "allowed_rtl": allowed_rtl,
@@ -148,6 +196,12 @@ def load_task_config(path: str | Path) -> dict[str, Any]:
         "simulator": str(raw.get("simulator") or "verilator"),
         "tool_root": _resolve_rel(base, raw.get("tool_root")),
     }
+    _add_filelists(cfg, _resolve_path_list(base, list_entries))
+    if fill_defaults:
+        _filelist_patch_root(cfg)
+        if not cfg["allowed_rtl"]:
+            cfg["allowed_rtl"] = _default_allowed_rtl(cfg)
+    return cfg
 
 
 def _write_optional_outputs(
@@ -219,6 +273,7 @@ def _merge_task_and_args(args: argparse.Namespace) -> dict[str, Any]:
         "task_id": getattr(args, "task_id", None) or "cli-task",
         "rtl_dir": None,
         "rtl": [],
+        "filelists": [],
         "include_dirs": [],
         "defines": [],
         "allowed_rtl": [],
@@ -231,7 +286,9 @@ def _merge_task_and_args(args: argparse.Namespace) -> dict[str, Any]:
         "tool_root": None,
     }
     if getattr(args, "task", None):
-        cfg.update(load_task_config(args.task))
+        cfg.update(_load_task_config(args.task, fill_defaults=False))
+        if not (cfg["filelists"] or getattr(args, "filelist", None)) and not cfg["allowed_rtl"]:
+            cfg["allowed_rtl"] = [p.name for p in cfg["rtl"]]
     if getattr(args, "task_id", None):
         cfg["task_id"] = args.task_id
     if getattr(args, "rtl_dir", None):
@@ -240,12 +297,18 @@ def _merge_task_and_args(args: argparse.Namespace) -> dict[str, Any]:
         if rdir not in cfg["include_dirs"]:
             cfg["include_dirs"].append(rdir)
     if getattr(args, "rtl", None):
-        cfg["rtl"] = [Path(p).resolve() for p in args.rtl]
+        explicit_rtl = [Path(p).resolve() for p in args.rtl]
+        if cfg["filelists"] or getattr(args, "filelist", None):
+            cfg["rtl"].extend(explicit_rtl)
+        else:
+            cfg["rtl"] = explicit_rtl
     if getattr(args, "include_dir", None):
         for inc in args.include_dir:
             p = Path(inc).resolve()
             if p not in cfg["include_dirs"]:
                 cfg["include_dirs"].append(p)
+    _add_filelists(cfg, [Path(p) for p in getattr(args, "filelist", None) or ()])
+    _filelist_patch_root(cfg)
     if getattr(args, "allowed", None):
         cfg["allowed_rtl"] = list(args.allowed)
     if getattr(args, "waveform", None):
@@ -285,7 +348,7 @@ def _merge_task_and_args(args: argparse.Namespace) -> dict[str, Any]:
     if not cfg["allowed_rtl"] and cfg["spec"] and cfg["spec"].get("allowed_rtl"):
         cfg["allowed_rtl"] = list(cfg["spec"]["allowed_rtl"])
     if not cfg["allowed_rtl"] and cfg["rtl"]:
-        cfg["allowed_rtl"] = [p.name for p in cfg["rtl"]]
+        cfg["allowed_rtl"] = _default_allowed_rtl(cfg) if cfg["filelists"] else [p.name for p in cfg["rtl"]]
     return cfg
 
 
@@ -511,9 +574,18 @@ def _evaluate_patch(
 
     with TemporaryDirectory(prefix="cj_cli_guard_") as tmp:
         stage = Path(tmp) / "work"
-        shutil.copytree(rtl_dir, stage)
+        if cfg.get("inferred_rtl_dir"):
+            for source in cfg["rtl"]:
+                target = stage / source.relative_to(rtl_dir)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, target)
+        else:
+            shutil.copytree(rtl_dir, stage)
         log_path = Path(tmp) / "patch.log"
-        err = apply_patch(stage, patch_path, allowed, log_path, _source_policy=source_policy)
+        err = apply_patch(
+            stage, patch_path, allowed, log_path, _source_policy=source_policy,
+            _include_dirs=cfg.get("include_dirs") or (), _defines=cfg.get("defines") or (),
+        )
         if err is not None:
             log_text = log_path.read_text(encoding="utf-8", errors="replace").strip() if log_path.is_file() else ""
             issues = [line.strip() for line in log_text.splitlines() if line.strip()][:10]
@@ -890,8 +962,9 @@ def _cmd_audit_tb(args: argparse.Namespace) -> int:
         raise ValueError("min_kill_rate must be between 0 and 1")
     if args.dry_run_mutants and args.keep_logs is not None:
         raise ValueError("--keep-logs requires a simulator-backed audit")
+    preprocessor = {"include_dirs": cfg["include_dirs"], "defines": cfg["defines"]}
     if args.dry_run_mutants:
-        result = {"status": "PREVIEW", "mutants": _select_mutants(sources, targets, args.max_mutants)}
+        result = {"status": "PREVIEW", "mutants": _select_mutants(sources, targets, args.max_mutants, **preprocessor)}
         code = EXIT_PASS
     else:
         if not tb:
@@ -902,7 +975,7 @@ def _cmd_audit_tb(args: argparse.Namespace) -> int:
             top=args.top or spec.get("tb_top"), simulator=cfg["simulator"], tool_root=cfg["tool_root"],
         )
         result = audit_testbench(sources, runner, target_files=targets,
-                                 max_mutants=args.max_mutants, min_kill_rate=args.min_kill_rate)
+                                 max_mutants=args.max_mutants, min_kill_rate=args.min_kill_rate, **preprocessor)
         code = {"PASS": EXIT_PASS, "INSUFFICIENT_EVIDENCE": EXIT_INVALID}.get(result["status"], EXIT_REJECT)
     _write_optional_outputs(result, out_json=args.out_json, report_md=args.report_md,
                             report_html=args.report_html, kind="mutation")
@@ -933,6 +1006,7 @@ def _add_common_task_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--candidate-id", help="Candidate identifier for output JSON / ranking")
     sp.add_argument("--rtl-dir", help="Directory containing RTL source files")
     sp.add_argument("--rtl", nargs="+", help="Explicit RTL source file path(s)")
+    sp.add_argument("-f", "--filelist", action="append", help="RTL compiler file list (repeatable)")
     sp.add_argument("-I", "--include-dir", action="append", help="Preprocessor include directory (repeatable)")
     sp.add_argument("--out-json", help="Write full JSON verdict (including ranker_candidate) to path")
     sp.add_argument("--report-md", help="Write deterministic Markdown audit report to path")
