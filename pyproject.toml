@@ -51,6 +51,7 @@ dev = [
 
 [project.scripts]
 chipjudge = "chipjudge.cli:main"
+chipjudge-mcp = "chipjudge.mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["chipjudge*"]
