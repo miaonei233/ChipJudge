@@ -2,6 +2,11 @@
 
 ## Unreleased (0.3.0-dev)
 
+- Recognize safe parameterized module instances in inactive RTL branches and validate multiline assertion macro casts across diff boundaries.
+- Generate deterministic XOR and XNOR mutants for RTL mutation audits.
+- Accept IEEE 1800 macro token concatenation, stringification and escaped quotes within MCP macro definitions. Keep includes confined to literal paths inside the workspace.
+- Put local setup, workspace replay and the Verdi adapter in the bilingual production quickstart.
+
 - Include changed RTL branch guards and module constants in patch-to-RCA signal alignment.
 - Support workspace include directories and defines in MCP mutation previews while keeping mutations out of included files and expansions.
 - Accept validated synthesis attributes, string parameters, SVA cycles, conditional directives and expanded register macros. Protect assertions across inactive preprocessor branches.

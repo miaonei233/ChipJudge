@@ -10,18 +10,9 @@
 
 ---
 
-## 五分钟快速上手（离线演示）
-
-准备 Python 3.10+ 和 `PATH` 上的 Git，安装带 AST 前端的 ChipJudge，即可在仓库根目录一键跑通离线演示（无需联网、大模型或仿真器）：
-
-```bash
-python -m pip install -e ".[ast]"
-python -B -X utf8 examples/demo_05_v2_cli_audit.py --output-dir demo-reports
-```
-
-脚本会在临时目录构造极简同步电路、合成故障/参考 VCD 波形和合法补丁，依次对三份答卷裁决并排位：正确答卷得 `L3_CAUSALLY_PROVEN`（退出码 `0`）、晚拍采样答卷触发 `SYMPTOM_AS_CAUSE` 得 `L0_REJECTED`（退出码 `2`）、仅观察答卷得 `L1_OBSERVATION_ONLY`（退出码 `3`），`rank` 选出 `correct`（退出码 `0`）。随后直接打开 `demo-reports/ranking.html` 或 `audit_*.html`（同步生成 Markdown 版本）即可查看报告。
-
 ## v0.3.0-dev
+
+[创建并运行本地任务](#创建并运行本地任务) · [用 VCD 或 FST 接入芯片仓库](#使用-vcd-或-fst-的只读工作区) · [绑定 Verdi FSDB 读取器](#synopsys-verdi-fsdb)
 
 ### 创建并运行本地任务
 
@@ -38,6 +29,17 @@ chipjudge audit-tb --task task.json --dry-run-mutants
 ```
 
 原生 FST 回放可安装 `fst` extra。任务模板附带强、弱测试台。安装 Icarus 后，可在任务目录运行 `chipjudge audit-tb --task task.json --simulator icarus --keep-logs counter-logs`，日志目录需为新目录。摘要包含脱敏的错误片段，工具或环境故障返回退出码 `4`。
+
+### 五分钟快速上手（离线演示）
+
+准备 Python 3.10+ 和 `PATH` 上的 Git，安装带 AST 前端的 ChipJudge，即可在仓库根目录一键跑通离线演示（无需联网、大模型或仿真器）：
+
+```bash
+python -m pip install -e ".[ast]"
+python -B -X utf8 examples/demo_05_v2_cli_audit.py --output-dir demo-reports
+```
+
+脚本会在临时目录构造极简同步电路、合成故障/参考 VCD 波形和合法补丁，依次对三份答卷裁决并排位：正确答卷得 `L3_CAUSALLY_PROVEN`（退出码 `0`）、晚拍采样答卷触发 `SYMPTOM_AS_CAUSE` 得 `L0_REJECTED`（退出码 `2`）、仅观察答卷得 `L1_OBSERVATION_ONLY`（退出码 `3`），`rank` 选出 `correct`（退出码 `0`）。随后直接打开 `demo-reports/ranking.html` 或 `audit_*.html`（同步生成 Markdown 版本）即可查看报告。
 
 ### RTL 编译文件列表
 
@@ -105,20 +107,20 @@ python -B -X utf8 examples/demo_06_tb_mutation_audit.py --output-dir demo-report
 
 #### 使用 VCD 或 FST 的只读工作区
 
-使用原生 FST 时安装 `chipjudge[ast,fst]`，只使用 VCD 时安装 `chipjudge[ast]` 即可。让 MCP 客户端从芯片仓库根目录启动进程，或在服务启动配置中将 `.` 换成仓库目录。
+原生 FST 回放需要安装 `chipjudge[ast,fst]`，VCD 回放安装 `chipjudge[ast]` 即可。以下配置假定 MCP 客户端从芯片仓库 `chip_repo` 的上级目录启动。若目录布局不同，将 `--workspace` 改为芯片仓库的位置。对应的终端命令是 `chipjudge-mcp --workspace chip_repo`。
 
 ```json
 {
   "mcpServers": {
     "chipjudge": {
       "command": "chipjudge-mcp",
-      "args": ["--workspace", "."]
+      "args": ["--workspace", "chip_repo"]
     }
   }
 }
 ```
 
-以下是 `chipjudge_verify_rca` 的调用参数示例。请按实际 RTL 和波形调整信号、源文件锚点及时间戳。
+将[编译文件列表](#rtl-编译文件列表)放在 `chip_repo/filelist.f`。调用 `chipjudge_verify_rca` 时，按实际任务调整路径、信号、源文件锚点和时间戳。使用 VCD 时，同样填写以下字段，将路径换成对应的 `.vcd` 文件。
 
 ```json
 {
@@ -142,7 +144,7 @@ python -B -X utf8 examples/demo_06_tb_mutation_audit.py --output-dir demo-report
 
 #### Synopsys Verdi FSDB
 
-使用 [Verdi FSDB 读取器模板](examples/fsdb_verdi_reader_template.py)，并将 `fsdbreport` 加入 PATH。以下配置假定客户端从能通过 `examples/fsdb_verdi_reader_template.py` 访问模板的目录启动。可按实际部署位置和波形信号调整模板参数及信号列表。
+安装 AST 扩展，并将 Verdi 的 `fsdbreport` 加入 PATH。以下配置假定客户端从 `ChipJudge` 和 `chip_repo` 两个检出目录的共同上级启动。用固定参数指定 [Verdi 读取器模板](examples/fsdb_verdi_reader_template.py)；每个信号各传一次 `--fsdb-reader-arg=--signal`，下一项填写信号名。传入以短横线开头的参数时保留等号。
 
 ```json
 {
@@ -150,9 +152,9 @@ python -B -X utf8 examples/demo_06_tb_mutation_audit.py --output-dir demo-report
     "chipjudge": {
       "command": "chipjudge-mcp",
       "args": [
-        "--workspace", ".",
+        "--workspace", "chip_repo",
         "--fsdb-reader", "python",
-        "--fsdb-reader-arg=examples/fsdb_verdi_reader_template.py",
+        "--fsdb-reader-arg=ChipJudge/examples/fsdb_verdi_reader_template.py",
         "--fsdb-reader-arg=--signal",
         "--fsdb-reader-arg=tb_counter.u_dut.cnt",
         "--fsdb-timeout", "10.0"

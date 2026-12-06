@@ -10,18 +10,9 @@ Use ChipJudge as the grading and causal-evidence audit layer on top of HWE-Bench
 
 ---
 
-## Quickstart (Five-Minute Offline Demo)
-
-With Python 3.10+ and Git on `PATH`, install ChipJudge with its AST frontend and run the offline demo from the repository root (no LLM or RTL simulator required):
-
-```bash
-python -m pip install -e ".[ast]"
-python -B -X utf8 examples/demo_05_v2_cli_audit.py --output-dir demo-reports
-```
-
-The demo creates a small clocked circuit, synthetic faulty and reference VCD traces, and a valid patch in a temporary directory. Its three audits produce `L3_CAUSALLY_PROVEN` (exit `0`), `L0_REJECTED` for a late timestamp (exit `2`), and `L1_OBSERVATION_ONLY` (exit `3`). `rank` selects `correct` (exit `0`). Open `demo-reports/ranking.html` for the comparison or `audit_*.html` for individual decisions (Markdown versions are generated alongside).
-
 ## v0.3.0-dev
+
+[Start a local task](#start-a-local-task) · [Connect an RTL repository with VCD or FST](#read-only-workspace-with-vcd-or-fst) · [Connect a Verdi FSDB reader](#synopsys-verdi-fsdb)
 
 ### Start a local task
 
@@ -38,6 +29,17 @@ chipjudge audit-tb --task task.json --dry-run-mutants
 ```
 
 Add the `fst` extra for native FST replay. The generated task includes strong and weak simulator testbenches. With Icarus available, run `chipjudge audit-tb --task task.json --simulator icarus --keep-logs counter-logs` from the task directory. Use a new log directory. The summary includes short, path-redacted failure excerpts and exit `4` identifies simulator tool or environment failures.
+
+### Quickstart (Five-Minute Offline Demo)
+
+With Python 3.10+ and Git on `PATH`, install ChipJudge with its AST frontend and run the offline demo from the repository root (no LLM or RTL simulator required):
+
+```bash
+python -m pip install -e ".[ast]"
+python -B -X utf8 examples/demo_05_v2_cli_audit.py --output-dir demo-reports
+```
+
+The demo creates a small clocked circuit, synthetic faulty and reference VCD traces, and a valid patch in a temporary directory. Its three audits produce `L3_CAUSALLY_PROVEN` (exit `0`), `L0_REJECTED` for a late timestamp (exit `2`), and `L1_OBSERVATION_ONLY` (exit `3`). `rank` selects `correct` (exit `0`). Open `demo-reports/ranking.html` for the comparison or `audit_*.html` for individual decisions (Markdown versions are generated alongside).
 
 ### RTL compiler file lists
 
@@ -105,20 +107,20 @@ The server offers RCA verification, static patch guarding, joint public auditing
 
 #### Read-only workspace with VCD or FST
 
-From the chip repository root, install `chipjudge[ast,fst]` for native FST support (`chipjudge[ast]` suffices for VCD). Start the MCP process with that repository as its working directory, or replace `.` with the repository directory in the server's launch configuration.
+Install `chipjudge[ast,fst]` for native FST replay, or `chipjudge[ast]` for VCD. Use this configuration when the MCP client starts in the directory containing the chip repository `chip_repo`. For other layouts, set `--workspace` to your checkout directory. The equivalent terminal command is `chipjudge-mcp --workspace chip_repo`.
 
 ```json
 {
   "mcpServers": {
     "chipjudge": {
       "command": "chipjudge-mcp",
-      "args": ["--workspace", "."]
+      "args": ["--workspace", "chip_repo"]
     }
   }
 }
 ```
 
-Example arguments for `chipjudge_verify_rca`. Adjust the signals, anchor and timestamps to match your RTL and traces.
+Put the [compiler file list](#rtl-compiler-file-lists) at `chip_repo/filelist.f`. Use these arguments for `chipjudge_verify_rca`, replacing the paths, signal names, source anchor and timestamps with values from your task. Use `.vcd` paths in the same fields for VCD replay.
 
 ```json
 {
@@ -142,7 +144,7 @@ Tool paths are relative to the workspace. Resolution checks nested file lists, F
 
 #### Synopsys Verdi FSDB
 
-Use the [Verdi FSDB reader template](examples/fsdb_verdi_reader_template.py) with `fsdbreport` on PATH. The following example assumes the MCP client starts in a directory containing the template at `examples/fsdb_verdi_reader_template.py`. Deploy it at a path accessible to the server operator and adjust the startup argument and signal catalog as needed.
+Install the AST extra and make Verdi's `fsdbreport` available on PATH. This configuration assumes your MCP client starts in the parent of two checkouts named `ChipJudge` and `chip_repo`. Point the fixed argument at the [Verdi reader template](examples/fsdb_verdi_reader_template.py) and repeat `--fsdb-reader-arg=--signal` with one following argument per signal. Keep the equals sign for arguments that begin with a dash.
 
 ```json
 {
@@ -150,9 +152,9 @@ Use the [Verdi FSDB reader template](examples/fsdb_verdi_reader_template.py) wit
     "chipjudge": {
       "command": "chipjudge-mcp",
       "args": [
-        "--workspace", ".",
+        "--workspace", "chip_repo",
         "--fsdb-reader", "python",
-        "--fsdb-reader-arg=examples/fsdb_verdi_reader_template.py",
+        "--fsdb-reader-arg=ChipJudge/examples/fsdb_verdi_reader_template.py",
         "--fsdb-reader-arg=--signal",
         "--fsdb-reader-arg=tb_counter.u_dut.cnt",
         "--fsdb-timeout", "10.0"
