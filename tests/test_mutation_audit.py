@@ -16,6 +16,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -98,6 +99,36 @@ class MutationAuditTests(unittest.TestCase):
             self.assertEqual(preview["status"], "PREVIEW")
             self.assertEqual([(m["source"], m["line"], m["before"]) for m in preview["mutants"]], [("dut.sv", 4, "&")])
             self.assertEqual(header.read_text(encoding="utf-8"), HEADER)
+
+    def test_xor_and_both_xnor_spellings_generate_gray_and_parity_mutants(self):
+        codec = """module dut(input logic [3:0] binary, input logic a, b,
+    output logic [3:0] gray, output logic even_parity, even_alias);
+  assign gray = binary ^ {1'b0, binary[3:1]};
+  assign even_parity = a ~^ b;
+  assign even_alias = a ^~ b;
+endmodule
+"""
+        variants = generate_rtl_mutants(codec, filename="dut.sv")
+        self.assertEqual([(m["line"], m["before"], m["after"]) for m in variants],
+                         [(3, "^", "~^"), (4, "~^", "^"), (5, "^~", "^")])
+
+        def evaluate(symbol, left, right, mask):
+            value = left ^ right
+            return value if symbol == "^" else value ^ mask
+
+        def truth_table(work):
+            source = (work / "dut.sv").read_text(encoding="utf-8")
+            ops = re.findall(r"assign \w+ = (?:binary|a) (\^~?|~\^) ", source)
+            self.assertEqual(len(ops), 3)
+            gray_ok = all(evaluate(ops[0], n, n >> 1, 15) == (n ^ (n >> 1)) for n in range(16))
+            parity_ok = all(evaluate(symbol, a, b, 1) == int(a == b)
+                            for symbol in ops[1:] for a in (0, 1) for b in (0, 1))
+            return {"status": "PASS" if gray_ok and parity_ok else "FAIL"}
+
+        strong = audit_testbench({"dut.sv": codec}, truth_table)
+        weak = audit_testbench({"dut.sv": codec}, lambda _: {"status": "PASS"})
+        self.assertEqual((strong["status"], strong["kill_rate"], strong["counts"]["killed"]), ("PASS", 1.0, 3))
+        self.assertEqual((weak["status"], weak["kill_rate"], weak["counts"]["survived"]), ("WEAK_TESTBENCH", 0.0, 3))
 
     def test_baseline_failure_blocks_mutants(self):
         calls = []

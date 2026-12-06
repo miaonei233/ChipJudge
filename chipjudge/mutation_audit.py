@@ -32,7 +32,7 @@ from .sim_runner import simulate
 
 _SWAPS = {
     "==": "!=", "!=": "==", "&&": "||", "||": "&&",
-    "&": "|", "|": "&", "+": "-", "-": "+",
+    "&": "|", "|": "&", "^": "~^", "~^": "^", "^~": "^", "+": "-", "-": "+",
     "<": "<=", "<=": "<", ">": ">=", ">=": ">",
 }
 _RUNNER_OUTCOMES = {"PASS": "survived", "FAIL": "killed", "COMPILE_ERROR": "compile_error", "TIMEOUT": "timeout"}
