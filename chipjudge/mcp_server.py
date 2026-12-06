@@ -132,8 +132,9 @@ def _public_audit(name: str, args: dict[str, Any]) -> dict[str, Any]:
         cfg = {"rtl_dir": rtl_dir, "rtl": paths, "allowed_rtl": list(sources), "waveform": waves}
         answer = {"causal_chain": args["causal_chain"]} if "causal_chain" in args else None
         rca, graph, chain, schema_error = _evaluate_rca(answer, None, cfg)
-        guard, patch_verdict, alignment = _evaluate_patch(patch, cfg, guard_only=True, graph=graph,
-                                                          validated_chain=chain)
+        guard, patch_verdict, alignment = _evaluate_patch(
+            patch, cfg, guard_only=True, graph=graph, validated_chain=chain, require_valid_syntax=True,
+        )
         guard.pop("issues", None)  # Internal tool logs can contain scratch paths.
         return _compute_unified_verdict(
             command=name.removeprefix("chipjudge_"), task_id="public", candidate_id="candidate",

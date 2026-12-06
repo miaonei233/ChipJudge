@@ -4,9 +4,7 @@
 
 它可以作为 HWE-Bench、CirFix 或芯片团队内部回归集之上的确定性阅卷与因果证据链审计层。评测方沿用已有题库，通过可移植的 `task.json` 接入 RTL、波形和回归用例。
 
-[![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-informational.svg)](pyproject.toml)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[Version 0.2.0](pyproject.toml) · Python 3.10+ · [MIT License](LICENSE)
 
 [English](README.md) | **简体中文**
 
@@ -22,6 +20,51 @@ python -B -X utf8 examples/demo_05_v2_cli_audit.py --output-dir demo-reports
 ```
 
 脚本会在临时目录构造极简同步电路、合成故障/参考 VCD 波形和合法补丁，依次对三份答卷裁决并排位：正确答卷得 `L3_CAUSALLY_PROVEN`（退出码 `0`）、晚拍采样答卷触发 `SYMPTOM_AS_CAUSE` 得 `L0_REJECTED`（退出码 `2`）、仅观察答卷得 `L1_OBSERVATION_ONLY`（退出码 `3`），`rank` 选出 `correct`（退出码 `0`）。随后直接打开 `demo-reports/ranking.html` 或 `audit_*.html`（同步生成 Markdown 版本）即可查看报告。
+
+## v0.3.0-dev
+
+### 测试台变异充分性审计
+
+对公开 RTL 文件运行仅使用 AST 的变异预览。
+
+```shell
+python -m chipjudge audit-tb --rtl dut.sv --max-mutants 12 --dry-run-mutants --out-json mutants.json
+```
+
+`--rtl-dir` 可查找 RTL 文件，`--task` 可读取任务配置。实际仿真时，通过 `--testbench tb.sv` 或任务的 `spec.testbench` 提供可信测试台，再选择 `--simulator icarus` 或 `--simulator verilator`，按需设置 `--top`。仿真运行失败视为击杀。编译错误从分母剔除，超时计入分母且不计为击杀。原始 RTL 基线必须通过。用 `--min-kill-rate` 设置阈值，用 `--report-md` 和 `--report-html` 导出离线报告。
+
+[演示 06](examples/demo_06_tb_mutation_audit.py) 对比纯 Python 真值表测试与恒通过测试，生成四份报告，无需仿真器。
+
+```shell
+python -B -X utf8 examples/demo_06_tb_mutation_audit.py --output-dir demo-reports
+```
+
+### 结构与波形后端
+
+自定义结构后端可实现 `StructuralBackend.build_graph()`。`build_signal_graph()` 默认使用 `SlangStructuralBackend`。`FsdbSliceWaveformBackend` 使用你配置的本地读取器和 FSDB 切片索引。索引中的路径相对于索引文件。切片允许有空档或共享端点，共享端点归后一个切片。
+
+```json
+[
+  {"path": "slice_001.fsdb", "t_start_ns": 0, "t_end_ns": 1000},
+  {"path": "slice_002.fsdb", "t_start_ns": 1000, "t_end_ns": 2500}
+]
+```
+
+在 `verify-rca` 或 `audit` 中传入 `--fsdb-index slices.json --fsdb-reader fsdb-json-reader`，即可接入符合协议的读取器，例如封装 Verdi `fsdbreport` 的脚本。参考波形用 `--ref-fsdb-index`，读取器参数可重复传入 `--fsdb-reader-arg`。读取器从 stdin 接收含 `operation` 和 `path` 的 JSON 对象。`signals` 输出完整信号名数组。`value_at` 读取 `signal` 和 `time_ns`，输出四态位串或 `null`。`transitions` 读取 `signal`、`start_ns` 和 `end_ns`，输出窗口内有序的 `[time_ns, value]` 对。窗口起点有值时一并返回。请求时间使用十进制纳秒字符串。读取器失败或超时时退出码为 `4`。详见[适配器实现](chipjudge/fsdb_adapter.py)。
+
+### MCP stdio 服务
+
+安装 AST extra 后，在 MCP 客户端注册本地 `chipjudge-mcp` 命令。
+
+```json
+{
+  "mcpServers": {
+    "chipjudge": {"command": "chipjudge-mcp", "args": []}
+  }
+}
+```
+
+服务提供 RCA 核验、静态补丁守卫、公开联合审计、排序和变异预览。将预处理后的 RTL 文本放入 `rtl_sources`，键为相对文件名，并按工具需要提供 `causal_chain`、统一格式 `patch` 或可选 `waveform_vcd` 文本。变异预览接收 `source_text`，排序接收 `candidates` 数组。工具使用随请求提交的数据。静态补丁守卫在临时目录中调用 Git。详见[MCP 工具参数](chipjudge/mcp_server.py)。
 
 ## v2 命令行用法
 
@@ -107,9 +150,9 @@ python -B -X utf8 examples/demo_04_single_result.py --simulator verilator --yosy
 在 Windows 上，如果 `yowasp-yosys.exe` 启动失败，可以用 MSYS2 UCRT64 的 Python 运行已安装的 YoWASP。先用带 pip 的 Python 将 YoWASP 安装到单独目录，再调整以下路径。示例使用 PowerShell。
 
 ```powershell
-$suite = 'C:\tools\oss-cad-suite'
-$msys = 'C:\msys64'
-$edaPython = 'C:\tools\chipjudge-eda-python'
+$suite = (Resolve-Path 'oss-cad-suite').Path
+$msys = (Resolve-Path 'msys64').Path
+$edaPython = Join-Path $env:TEMP 'chipjudge-eda-python'
 python -m pip install --target $edaPython "yowasp-yosys==0.71.0.0.post1285"
 $env:PATH = "$msys\usr\bin;$msys\ucrt64\bin;$env:PATH"
 $env:PYTHONPATH = $edaPython
@@ -188,7 +231,7 @@ ChipJudge 的核心机制在一项冻结的历史评测研究中通过了 8 个�
 
 ### 独立交叉验证亮点（CP6：`verilog-axis` 与 `verilog-axi`）
 
-为防止单次运行偶然性或评测偏差，针对基于 [alexforencich/verilog-axis](https://github.com/alexforencich/verilog-axis)（`axis_adapter.v`、`axis_pipeline_fifo.v`、`axis_fifo.v`、`axis_frame_len.v`）与 [alexforencich/verilog-axi](https://github.com/alexforencich/verilog-axi)（`axi_ram_wr_if.v`）5 个真实历史 Bug 修复提交构建的 CP6 基准，使用宿主机原生 EDA 工具链（CPython 3.13 + Icarus Verilog / `cocotb` / `MyHDL` / Yosys）对照密封 SHA-256 清单进行了端到端独立复跑：
+为防止单次运行偶然性或评测偏差，针对基于 `alexforencich/verilog-axis`（`axis_adapter.v`、`axis_pipeline_fifo.v`、`axis_fifo.v`、`axis_frame_len.v`）与 `alexforencich/verilog-axi`（`axi_ram_wr_if.v`）5 个真实历史 Bug 修复提交构建的 CP6 基准，使用宿主机原生 EDA 工具链（CPython 3.13 + Icarus Verilog / `cocotb` / `MyHDL` / Yosys）对照密封 SHA-256 清单进行了端到端独立复跑：
 
 | 核验指标 | 基线原跑 | 独立复跑 | 一致性 |
 | :--- | :---: | :---: | :---: |
@@ -323,7 +366,7 @@ chipjudge/
 
 ### EDA 工具链配置与宿主安全边界（仅运行 `sim_runner` 与完整 `judge()` 时需要）
 
-证据溯源核验、保守排序器与全部单元测试均**无需任何 EDA 工具**（`apply_patch()` 与补丁守卫单测需 `PATH` 中有 `git`）。如需调用 `chipjudge.judge()` 或 `chipjudge.simulate()` 运行真实动态仿真与 Yosys 综合检查，请确保 `iverilog`、`vvp` 与 `yosys` 在系统 `PATH` 中，或将环境变量 `CHIPJUDGE_EDA_ROOT` / `OSS_CAD_SUITE` 指向 [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build) 安装目录。
+证据溯源核验、保守排序器与全部单元测试均**无需任何 EDA 工具**（`apply_patch()` 与补丁守卫单测需 `PATH` 中有 `git`）。如需调用 `chipjudge.judge()` 或 `chipjudge.simulate()` 运行真实动态仿真与 Yosys 综合检查，请确保 `iverilog`、`vvp` 与 `yosys` 在系统 `PATH` 中，或将环境变量 `CHIPJUDGE_EDA_ROOT` / `OSS_CAD_SUITE` 指向 OSS CAD Suite 安装目录。
 
 > **执行安全边界：** 本机 `git`、`iverilog`、`vvp` 与 `yosys` 子进程均以调用方当前的宿主操作系统权限与环境运行（仅使用独立临时目录），ChipJudge 本身不提供操作系统内核/容器级沙箱隔离。运行不可信来源的 RTL 或测试台时，请务必在隔离的容器或虚拟机中执行。
 

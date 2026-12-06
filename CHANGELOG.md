@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (0.3.0-dev)
+
+- Add `audit-tb`, deterministic single-site RTL mutations and offline testbench adequacy reports.
+- Add `StructuralBackend` and an indexed FSDB adapter for explicitly configured readers.
+- Add `chipjudge-mcp` with public RCA, patch guard, joint audit, ranking and mutation tools.
+- Report opaque RTL boundaries as unverified when the dependency may cross an unresolved instance. Reject sequential X/Z claims when the destination already had at least as many unknown bits.
+
 ## 0.2.0
 
 - Add deterministic AST driver-cone checks, VCD and FST waveform replay, and causal evidence levels for RTL debugging.

@@ -40,6 +40,7 @@ from typing import Any, Sequence
 
 from .chain_schema import validate_causal_chain
 from .chain_structure import (
+    _parse_syntax_tree,
     build_signal_graph,
     extract_patch_modified_signals,
     has_pyslang,
@@ -481,6 +482,7 @@ def _evaluate_patch(
     validated_chain: dict[str, Any] | None = None,
     work_out: Path | None = None,
     yosys_skip: bool = False,
+    require_valid_syntax: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Run AST+text anti-cheat guard, optional signal alignment, and optional simulation."""
     if patch_path is None:
@@ -514,6 +516,19 @@ def _evaluate_patch(
                 {"status": "FAIL", "reason": err},
                 {"status": "NOT_PROVIDED"},
             )
+
+        if require_valid_syntax:
+            for rel in sorted(allowed):
+                path = stage / rel
+                if not path.is_file():
+                    continue
+                tree, _ = _parse_syntax_tree(path.read_text(encoding="utf-8-sig"), name=rel)
+                if any(diag.isError() for diag in tree.diagnostics):
+                    return (
+                        {"status": "BLOCKED", "error": "RTL_SYNTAX_ERROR", "source": rel},
+                        {"status": "FAIL", "reason": "RTL_SYNTAX_ERROR"},
+                        signal_alignment,
+                    )
 
         patch_guard: dict[str, Any] = {"status": "PASSED"}
         if validated_chain is not None and has_pyslang():

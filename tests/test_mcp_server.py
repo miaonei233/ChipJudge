@@ -146,3 +146,14 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(audit["signal_alignment"]["status"], "CONSISTENT")
         ranked = _result(_memory([*START, _call("rank", 7, candidates=[audit])])[-1])
         self.assertEqual(ranked["leader"], audit["candidate_id"])
+
+
+    @unittest.skipUnless(has_pyslang(), "pyslang is required for static syntax checks")
+    def test_static_patch_guard_rejects_patched_rtl_syntax_error(self):
+        invalid = SOURCE.replace("a & b", "a & ")
+        patch = "".join(unified_diff(SOURCE.splitlines(keepends=True), invalid.splitlines(keepends=True),
+                                     fromfile="a/dut.sv", tofile="b/dut.sv"))
+        result = _result(_memory([*START, _call("judge_patch_guard", 2,
+                                                rtl_sources={"dut.sv": SOURCE}, patch=patch)])[-1])
+        self.assertEqual(result["patch_guard"]["status"], "BLOCKED")
+        self.assertEqual(result["patch_guard"]["error"], "RTL_SYNTAX_ERROR")
