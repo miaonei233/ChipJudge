@@ -459,3 +459,55 @@ class McpWorkspaceTests(unittest.TestCase):
         self.assertEqual(replies[5]["error"]["code"], -32602)
         self.assertEqual(replies[6]["error"]["code"], -32602)
         self.assertEqual(self.snapshot(), before)
+
+    @unittest.skipUnless(has_pyslang(), "AST extra is required")
+    def test_workspace_and_inline_accept_ieee_macro_operators(self):
+        tick = chr(96)
+        stringify = tick + '"'
+        escaped = tick + "\\" + tick + '"'
+        header = (f"{tick}define JOIN(a,b) a{tick}{tick}b\n"
+                  f"{tick}define STRINGIFY(x) {stringify}x{stringify}\n"
+                  f"{tick}define QUOTES(x) {stringify}quoted {escaped}x{escaped}{stringify}\n"
+                  f"{tick}define DECLARE(name, expr) \\\n"
+                  f"  wire name{tick}{tick}_sel; \\\n"
+                  f"  assign name{tick}{tick}_sel = expr;\n")
+        rtl = ("module dut(input logic a,b,output logic y);\n"
+               f"  {tick}DECLARE(tmp,b)\n"
+               f"  localparam string LABEL = {tick}STRINGIFY(marker);\n"
+               f"  localparam string MESSAGE = {tick}QUOTES(marker);\n"
+               f"  localparam int LINE = {tick}__LINE__;\n"
+               f"  localparam string FILE_NAME = {tick}__FILE__;\n"
+               f"  assign y = a & {tick}JOIN(tmp,_sel);\nendmodule\n")
+        self.put("rtl/prim_macros.svh", header.replace("\n", "\r\n"))
+        self.put("rtl/dut.sv", f'{tick}include "prim_macros.svh"\n' + rtl)
+        before = self.snapshot()
+        replies = self.stdio([
+            _call("list_mutants", 2, source_path="rtl/dut.sv"),
+            _call("list_mutants", 3, source_text=header + rtl),
+        ])
+        for reply in (replies[2], replies[3]):
+            mutants = _result(reply)["mutants"]
+            self.assertEqual([(m["before"], m["after"]) for m in mutants], [("&", "|")])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_macro_operators_keep_workspace_include_and_directive_boundaries(self):
+        tick = chr(96)
+        header = f"{tick}define JOIN(a,b) a{tick}{tick}b\n"
+        self.put("rtl/dut.sv", f'{tick}include "prim_macros.svh"\n' + SOURCE)
+        (self.parent / "outside.svh").write_text("", encoding="utf-8")
+        for fragment in (
+            f'{tick}include "../../outside.svh"\n',
+            f'{tick}define LOAD() \\\n  {tick}include "../../outside.svh"\n',
+            f'{tick}line 1 "relabeled.sv" 0\n',
+            f"{tick}pragma protect begin\n",
+            f"{tick}UNRESOLVED(a)\n",
+            f"wire name{tick}{tick}_suffix;\n",
+            f"{tick}\n",
+            f'{tick}define BAD(x) {tick}"x\n',
+            f'{tick}define BAD(x) {tick}\\{tick}"x\n',
+        ):
+            with self.subTest(fragment=fragment):
+                self.put("rtl/prim_macros.svh", header + fragment)
+                reply = _memory([*START, _call("list_mutants", 2, source_path="rtl/dut.sv")],
+                                workspace=Workspace(self.root))[-1]
+                self.assertEqual(reply["error"]["code"], -32602, reply)

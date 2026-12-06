@@ -124,57 +124,128 @@ _SAFE_DIRECTIVES = {
     "timescale", "default_nettype", "resetall", "celldefine", "endcelldefine",
     "define", "undef", "ifdef", "ifndef", "elsif", "else", "endif",
 }
+_BUILTIN_MACROS = {"__FILE__", "__LINE__"}
 _BLOCKED_DIRECTIVES = {
     "line", "pragma", "begin_keywords", "end_keywords", "undefineall",
     "unconnected_drive", "nounconnected_drive", "protect", "endprotect",
     "protected", "endprotected", "uselib", "default_decay_time", "default_trireg_strength",
 }
-_NON_CODE = re.compile(r'//[^\r\n]*|/\*[\s\S]*?(?:\*/|\Z)|"(?:\\[\s\S]|[^"\\])*"')
-_WORKSPACE_NON_CODE = re.compile(r'//[^\r\n]*|/\*[\s\S]*?(?:\*/|\Z)|"(?:\\(?:\r?\n|[^\r\n])|[^"\\\r\n])*"')
-_PREPROCESSOR_TOKEN = re.compile(r"\x60\s*([A-Za-z_][A-Za-z0-9_$]*)?")
-_INCLUDE = re.compile(r'[ \t]*(?:"([^"\r\n\\]+)"|<([^<>\r\n\\]+)>)[ \t]*(?=\r?$)', re.MULTILINE)
+_PREPROCESSOR_LEXEME = re.compile(
+    r'(?P<operator>\x60\\\x60"|\x60"|\x60\x60)'
+    r'|(?P<comment>//[^\n]*|/\*[\s\S]*?(?:\*/|\Z))'
+    r'|(?P<string>"(?:\\[\s\S]|[^"\\\n])*")'
+)
+_PREPROCESSOR_TOKEN = re.compile(r"\x60[ \t]*([A-Za-z_][A-Za-z0-9_$]*)?")
+_DEFINITION_HEAD = re.compile(r"\x60[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_$]*)")
+_DEFINITION_END = re.compile(r"(?<!\\)\n")
+_PARENTHESIS = re.compile(r"[()]")
+_INCLUDE = re.compile(r'[ \t]*(?:"([^"\n\\\x60]+)"|<([^<>\n\\\x60]+)>)[ \t]*(?=$)', re.MULTILINE)
 _DEFINE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*(?:=[^\x60\r\n\\]*)?")
+_CONCAT, _STRINGIFY, _ESCAPED_QUOTE = (chr(96) * 2, chr(96) + '"', chr(96) + "\\" + chr(96) + '"')
 
 
 def _mask(text: str) -> str:
-    return re.sub(r"[^\r\n]", " ", text)
+    return re.sub(r"[^\n]", " ", text)
 
 
-def require_inline_directives(text: str) -> None:
-    """Allow self-contained preprocessing while excluding external directives."""
-    for source in (text, re.sub(r"\\\r?\n", "", text)):
-        code = _NON_CODE.sub(" ", source)
-        defined = set(re.findall(r"\x60\s*define\s+([A-Za-z_][A-Za-z0-9_$]*)", code))
-        for token in _PREPROCESSOR_TOKEN.finditer(code):
-            word = token.group(1)
-            if word not in _SAFE_DIRECTIVES | defined or word in {"include", "line", "pragma",
-                                                                   "begin_keywords", "end_keywords"}:
-                raise WorkspaceInputError("Disallowed or unresolved Verilog preprocessor directive")
+def _definition_bodies(code: str) -> tuple[set[str], list[tuple[int, int]]]:
+    declared, bodies = set(), []
+    end = 0
+    for definition in _DEFINITION_HEAD.finditer(code):
+        if definition.start() < end:
+            continue
+        declared.add(definition[1])
+        start = definition.end()
+        newline = _DEFINITION_END.search(code, start)
+        end = len(code) if newline is None else newline.start()
+        if code[start:start + 1] == "(":
+            depth = 0
+            for paren in _PARENTHESIS.finditer(code, start, end):
+                depth += 1 if paren[0] == "(" else -1
+                if depth == 0:
+                    start = paren.end()
+                    break
+            else:
+                start = end
+        bodies.append((start, end))
+    return declared, bodies
 
 
-def _workspace_directives(text: str) -> tuple[set[str], set[str], list[tuple[str, bool]]]:
+def _check_macro_operators(
+    source: str, code: str, bodies: list[tuple[int, int]], operators: list[re.Match[str]],
+) -> None:
+    idx = 0
+    for start, end in bodies:
+        stringifying = False
+        while idx < len(operators) and operators[idx].start() < end:
+            token = operators[idx]
+            pos, stop = token.span()
+            if pos < start:
+                raise WorkspaceInputError("Verilog macro operators must appear in a macro replacement body")
+            if token[0] == _STRINGIFY:
+                stringifying = not stringifying
+            elif token[0] == _ESCAPED_QUOTE and not stringifying:
+                raise WorkspaceInputError("A Verilog macro escaped quote must be inside stringification")
+            elif token[0] == _CONCAT and (
+                source[pos - 1:pos] == chr(96) or source[stop:stop + 1] == chr(96)
+                or not code[start:pos].strip() or not code[stop:end].strip()
+            ):
+                raise WorkspaceInputError("Verilog token concatenation requires two macro operands")
+            idx += 1
+        if stringifying:
+            raise WorkspaceInputError("Unterminated Verilog macro stringification")
+    if idx < len(operators):
+        raise WorkspaceInputError("Verilog macro operators must appear in a macro replacement body")
+
+
+def _source_directives(text: str, *, allow_includes: bool) -> tuple[set[str], set[str], list[tuple[str, bool]]]:
     declared, macros, includes = set(), set(), []
-    text = text.removeprefix("\ufeff")
-    for source in dict.fromkeys((text, re.sub(r"\\\r?\n", "", text))):
-        code = _WORKSPACE_NON_CODE.sub(lambda m: _mask(m[0]), source)
+    text = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    # Check physical source and continuations so a split token cannot hide a directive.
+    for source in dict.fromkeys((text, re.sub(r"\\\n", "", text))):
+        operators: list[re.Match[str]] = []
+
+        def mask_lexeme(match: re.Match[str]) -> str:
+            if match.lastgroup == "operator":
+                operators.append(match)
+                return "!" * len(match[0])  # Keep separate tokens from merging across an operator.
+            return _mask(match[0])
+
+        code = _PREPROCESSOR_LEXEME.sub(mask_lexeme, source)
         if '"' in code:
-            raise WorkspaceInputError("Malformed workspace Verilog string")
-        uncommented = _WORKSPACE_NON_CODE.sub(lambda m: m[0] if m[0].startswith('"') else _mask(m[0]), source)
-        declared.update(re.findall(r"\x60\s*define\s+([A-Za-z_][A-Za-z0-9_$]*)", code))
+            raise WorkspaceInputError("Malformed Verilog string")
+        names, bodies = _definition_bodies(code)
+        _check_macro_operators(source, code, bodies, operators)
+        declared.update(names)
+        uncommented = _PREPROCESSOR_LEXEME.sub(lambda m: _mask(m[0]) if m.lastgroup == "comment" else m[0], source)
         for token in _PREPROCESSOR_TOKEN.finditer(code):
-            word = token.group(1)
+            word = token[1]
             if word == "include":
+                if not allow_includes:
+                    raise WorkspaceInputError("Disallowed or unresolved Verilog preprocessor directive")
                 start = code.rfind("\n", 0, token.start()) + 1
                 literal = _INCLUDE.match(uncommented, token.end())
-                if code[start:token.start()].strip() or literal is None:
+                if (code[start:token.start()].strip() or literal is None
+                        or any(lo <= token.start() < hi for lo, hi in bodies)):
                     raise WorkspaceInputError("Workspace includes require a standalone literal path")
                 quoted, angled = literal.groups()
                 includes.append((quoted if quoted is not None else angled, angled is not None))
             elif word in _BLOCKED_DIRECTIVES or word is None:
                 raise WorkspaceInputError("Disallowed Verilog preprocessor directive")
-            elif word not in _SAFE_DIRECTIVES:
+            elif word not in _SAFE_DIRECTIVES and word not in _BUILTIN_MACROS:
                 macros.add(word)
     return declared, macros, list(dict.fromkeys(includes))
+
+
+def require_inline_directives(text: str) -> None:
+    """Allow self-contained preprocessing while excluding external directives."""
+    declared, used, _ = _source_directives(text, allow_includes=False)
+    if not used <= declared:
+        raise WorkspaceInputError("Disallowed or unresolved Verilog preprocessor directive")
+
+
+def _workspace_directives(text: str) -> tuple[set[str], set[str], list[tuple[str, bool]]]:
+    return _source_directives(text, allow_includes=True)
 
 
 class WorkspaceRtl:
