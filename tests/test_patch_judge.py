@@ -336,6 +336,46 @@ class PatchGuardTests(unittest.TestCase):
                 with self.subTest(code=code):
                     self.assertTrue(scan_rtl_diff_safety(before, code, include_dirs=[root]))
 
+    def test_parameterized_module_instances_survive_an_inactive_branch_without_packages(self) -> None:
+        tick = chr(96)
+        before = (f"module dut(input logic a, output logic y);\n{tick}ifdef VOTER_DEBUG\n"
+                  f"{tick}else\n  assign y = a;\n{tick}endif\nendmodule\n")
+        for inst in (
+            "rvogate #(1) u_g (.a(a));",
+            "voter #(.Width(1)) u_v (\n  .a(a)\n);",
+            "rvtmr #($bits(pkg::t)) u_t (\n  .a(a)\n);",
+        ):
+            with self.subTest(inst=inst):
+                self.assertEqual(scan_rtl_diff_safety(before, before.replace(f"{tick}else", inst + f"\n{tick}else")), [])
+        self.assertFalse(has_unsafe_rtl_tokens("rvogate #(1) u_g (.a(a));"))
+        for rejected in (
+            "#5 q <= d;",
+            "assign #1 y = a;",
+            "#(5) q = d;",
+            "#0;",
+            'mod #($display("x")) u_m ();',
+            "mod #(1; 2) u_m ();",
+            "mod #(initial) u_m ();",
+            f"mod #({tick}VAL) u_m ();",
+        ):
+            with self.subTest(rejected=rejected):
+                after = before.replace(f"{tick}else", rejected + f"\n{tick}else")
+                self.assertTrue(scan_rtl_diff_safety(before, after))
+        incomplete = before.replace(f"{tick}else", f"voter #(.Width(1)) u_v (\n{tick}else")
+        self.assertTrue(scan_rtl_diff_safety(before, incomplete))
+
+    def test_multiline_assertion_macro_casts_across_diff_boundaries(self) -> None:
+        tick = chr(96)
+        predicate = "    cnt == Width'($past(cnt[1]) + $past(step)) + 4'd1,\n"
+        closing = "    clk)\n"
+        before = "module dut;\n  assign y = cond_fn(\n" + predicate + closing + "  ;\nendmodule\n"
+        after = ("module dut;\n" + f"  {tick}CALIPTRA_ASSERT(NewProp,\n"
+                 + predicate + closing + "endmodule\n")
+        self.assertEqual(scan_rtl_diff_safety(before, after), [])
+        for bad in ("$finish", '$display("x")', f"{tick}UNRESOLVED", "force q", "q; d"):
+            with self.subTest(bad=bad):
+                self.assertTrue(scan_rtl_diff_safety(before, after.replace("$past(cnt[1])", bad)))
+
     def test_lint_non_regression_rules(self) -> None:
         log = "Warning: Wire dut.q is used but has no driver.\nERROR: Found 1 problems in 'check -assert'.\n"
         baseline = {"exit_code": 1, **lint_diagnostics(log)}

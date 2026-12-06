@@ -1553,8 +1553,10 @@ def _collect_ast_safety_profile(
                 value = getattr(getattr(item, "initializer", None), "expr", None)
                 if getattr(value, "kind", None) == SyntaxKind.StringLiteralExpression:
                     approve(value, "string")
-        elif kind in (SyntaxKind.ParameterValueAssignment, SyntaxKind.ParameterPortList):
+        elif kind == SyntaxKind.ParameterPortList:
             approve(node.hash, "hash")
+        elif kind == SyntaxKind.ParameterValueAssignment:
+            approve(node, "parameter_values")
         elif kind == SyntaxKind.DelayedSequenceElement and in_assertion and not in_assert_action:
             approve(node.doubleHash, "cycle")
 
@@ -1622,6 +1624,14 @@ def _collect_ast_safety_profile(
         "approved_spans": {entry for entry in approved_spans
                            if not entry[2].endswith("_macro") or entry[:2] not in unsafe_expansions},
     }
+
+
+def _is_module_instantiation(source: str) -> bool:
+    """Parse an isolated instantiation without elaborating packages or child modules."""
+    tree, _ = _parse_syntax_tree(f"module chipjudge_probe;\n{source}\nendmodule")
+    members = list(tree.root.members) if tree.root.kind == SyntaxKind.ModuleDeclaration else []
+    return (len(members) == 1 and members[0].kind == SyntaxKind.HierarchyInstantiation
+            and not any(diag.isError() for diag in tree.diagnostics))
 
 
 def _analyze_rtl_ast_safety_detail(

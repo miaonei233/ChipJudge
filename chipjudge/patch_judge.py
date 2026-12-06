@@ -50,7 +50,7 @@ import subprocess
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any, Callable, Iterable, Sequence
 
-from .chain_structure import _analyze_rtl_ast_safety_detail, analyze_rtl_ast_safety, has_pyslang
+from .chain_structure import _analyze_rtl_ast_safety_detail, _is_module_instantiation, analyze_rtl_ast_safety, has_pyslang
 from .logic_checks import check_combinational_logic
 from .parameter_checks import check_parameter_widths
 from .provenance import evaluate_bundle
@@ -190,6 +190,8 @@ def has_unsafe_rtl_tokens(line: str) -> bool:
     code, unclosed = strip_verilog_comments(line)
     if unclosed:
         return True
+    if "#" in code and has_pyslang():
+        code = _mask_module_parameterizations([code], {0})[0]
     return _has_unsafe_tokens_stripped(code)
 
 
@@ -198,10 +200,10 @@ _ASSERTION_REFLOW_RE = re.compile(
 )
 
 
-def _safe_assertion_macro_lines(lines: list[str], start: int, end: int) -> set[int]:
-    """Return line indices belonging to clean, balanced added `` `*_ASSERT*(...) `` calls."""
+def _safe_assertion_macro_lines(lines: list[str]) -> set[int]:
+    """Recognize complete calls even when the diff shares some of their lines."""
     safe: set[int] = set()
-    idx = start
+    idx, end = 0, len(lines)
     while idx < end:
         match = _ASSERT_MACRO_START_RE.match(lines[idx])
         if not match:
@@ -296,6 +298,13 @@ def _mask_ast_approvals(source: str, spans: set[tuple[int, int, str]]) -> str:
             if (unclosed or not code.startswith("(*") or not code.endswith("*)")
                     or any(char in code for char in "\x60$#;") or _SIM_ONLY_KEYWORD_RE.search(code)):
                 continue
+        elif category == "parameter_values":
+            code, unclosed = strip_verilog_comments(text)
+            head = re.match(r"#\s*\(", code)
+            if (not unclosed and head and code.endswith(")")
+                    and _clean_macro_arguments(code[head.end():-1], assertion=False)):
+                edits[start] = 32
+            continue
         elif category == "string" and not _STRING_LITERAL.fullmatch(text):
             continue
         edits[start:end] = bytes(byte if byte in (10, 13) else 32 for byte in raw[start:end])
@@ -338,6 +347,29 @@ def _parenthesis_end(text: str, opening: int) -> int | None:
             if depth == 0:
                 return pos + 1
     return None
+
+
+_MODULE_PARAMETERIZATION = re.compile(r"(?m)^[ \t]*(?:[A-Za-z_][A-Za-z0-9_$]*)\s*(#)\s*\(")
+
+
+def _mask_module_parameterizations(lines: list[str], changed: set[int]) -> list[str]:
+    """Validate a complete module instance when the full-file AST omits its branch."""
+    source = "\n".join(lines)
+    visible = _quoted_blanks(source)
+    text = list(source)
+    for match in _MODULE_PARAMETERIZATION.finditer(visible):
+        marker = match.start(1)
+        if source.count("\n", 0, marker) not in changed:
+            continue
+        close = _parenthesis_end(visible, match.end() - 1)
+        if close is None or not _clean_macro_arguments(source[match.end():close - 1], assertion=False):
+            continue
+        end = visible.find(";", close)
+        if end >= 0:
+            candidate = source[match.start():end + 1]
+            if chr(96) not in candidate and _is_module_instantiation(candidate):
+                text[marker] = " "
+    return "".join(text).split("\n")
 
 
 def _text_assertion_profile(
@@ -448,6 +480,11 @@ def scan_rtl_diff_safety(
         violations.extend(ast_violations)
         checked_code, _ = strip_verilog_comments(_mask_ast_approvals(after_source, approvals))
         checked_lines = checked_code.split("\n")
+        parameter_lines = {n for tag, _, _, start, end in operations if tag in ("replace", "insert")
+                           for n in range(start, end) if "#" in checked_lines[n]}
+        if parameter_lines:
+            checked_lines = _mask_module_parameterizations(checked_lines, parameter_lines)
+    safe_assert_lines = _safe_assertion_macro_lines(after_lines)
     # Context offsets were measured on the comment-stripped original. Mask any
     # remaining SVA markers there, then use it only to relax AST-unseen SVA lines.
     sva_lines = _mask_sva_tokens(after_lines, sva_contexts)
@@ -474,7 +511,6 @@ def scan_rtl_diff_safety(
                     ):
                         violations.append(f"L{lineno + 1}: removed/weakened assertion: {removed}")
         if tag in ("replace", "insert"):
-            safe_assert_lines = _safe_assertion_macro_lines(after_lines, j1, j2)
             for lineno in range(j1, j2):
                 line = after_lines[lineno]
                 if _CONDITIONAL_TOKEN.search(_quoted_blanks(line)):
