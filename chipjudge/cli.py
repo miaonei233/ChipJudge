@@ -47,12 +47,15 @@ from .chain_structure import (
     verify_patch_signal_alignment,
 )
 from .chain_temporal import open_waveform, verify_causal_chain_temporal
+from .mutation_audit import _select_mutants, _source_texts, audit_testbench, make_simulation_runner
 from .patch_judge import apply_patch, hashes
 from .provenance import evaluate_bundle
 from .ranker import rank_candidates
 from .reporter import (
     render_audit_html,
     render_audit_markdown,
+    render_mutation_html,
+    render_mutation_markdown,
     render_rank_html,
     render_rank_markdown,
 )
@@ -156,12 +159,14 @@ def _write_optional_outputs(
     if report_md:
         p = Path(report_md)
         p.parent.mkdir(parents=True, exist_ok=True)
-        md = render_rank_markdown(payload, title=title) if kind == "rank" else render_audit_markdown(payload, title=title)
+        renderer = {"rank": render_rank_markdown, "mutation": render_mutation_markdown}.get(kind, render_audit_markdown)
+        md = renderer(payload, title=title)
         p.write_text(md, encoding="utf-8")
     if report_html:
         p = Path(report_html)
         p.parent.mkdir(parents=True, exist_ok=True)
-        doc = render_rank_html(payload, title=title) if kind == "rank" else render_audit_html(payload, title=title)
+        renderer = {"rank": render_rank_html, "mutation": render_mutation_html}.get(kind, render_audit_html)
+        doc = renderer(payload, title=title)
         p.write_text(doc, encoding="utf-8")
 
 
@@ -821,6 +826,46 @@ def _cmd_rank(args: argparse.Namespace) -> int:
     return EXIT_PASS if ranked.get("leader") else EXIT_REJECT
 
 
+def _cmd_audit_tb(args: argparse.Namespace) -> int:
+    cfg = _merge_task_and_args(args)
+    spec = cfg["spec"] or {}
+    base = cfg["rtl_dir"] or (cfg["case_dir"] / "public" if cfg["case_dir"] else cfg.get("base_dir"))
+    rtl = cfg["rtl"]
+    if not rtl and base:
+        rtl = [(base / name).resolve() for name in spec.get("rtl", ())]
+    if not rtl:
+        raise ValueError("audit-tb requires RTL files")
+    tb = [Path(name).resolve() for name in args.testbench or ()]
+    if not args.dry_run_mutants and not tb and spec.get("testbench"):
+        if base is None:
+            raise ValueError("A testbench base directory is required")
+        tb = [(base / path).resolve() for path in spec["testbench"]]
+    paths = list(dict.fromkeys([*rtl, *tb]))
+    names = {path: path.relative_to(base).as_posix() if base and path.is_relative_to(base) else path.name
+             for path in paths}
+    sources = _source_texts([(names[path], path.read_text(encoding="utf-8-sig")) for path in paths])
+    targets = [names[path] for path in rtl if path not in tb]
+    if not 0 <= args.min_kill_rate <= 1:
+        raise ValueError("min_kill_rate must be between 0 and 1")
+    if args.dry_run_mutants:
+        result = {"status": "PREVIEW", "mutants": _select_mutants(sources, targets, args.max_mutants)}
+        code = EXIT_PASS
+    else:
+        if not tb:
+            raise ValueError("Simulation requires --testbench or a task spec with testbench files")
+        runner = make_simulation_runner(
+            sources=list(sources), includes=[".", *cfg["include_dirs"]], defines=cfg["defines"],
+            top=args.top or spec.get("tb_top"), simulator=cfg["simulator"], tool_root=cfg["tool_root"],
+        )
+        result = audit_testbench(sources, runner, target_files=targets,
+                                 max_mutants=args.max_mutants, min_kill_rate=args.min_kill_rate)
+        code = {"PASS": EXIT_PASS, "INSUFFICIENT_EVIDENCE": EXIT_INVALID}.get(result["status"], EXIT_REJECT)
+    _write_optional_outputs(result, out_json=args.out_json, report_md=args.report_md,
+                            report_html=args.report_html, kind="mutation")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return code
+
+
 def _add_common_task_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--task", help="Path to portable task.json configuration")
     sp.add_argument("--task-id", help="Override task identifier shown in reports")
@@ -891,6 +936,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_rank.add_argument("--report-md", help="Write deterministic Markdown ranking report to path")
     p_rank.add_argument("--report-html", help="Write offline single-file HTML ranking report to path")
     p_rank.set_defaults(func=_cmd_rank)
+
+    p_tb = sub.add_parser("audit-tb", help="Audit RTL testbench adequacy with single-site mutations")
+    _add_common_task_args(p_tb)
+    p_tb.add_argument("--max-mutants", type=int, default=12)
+    p_tb.add_argument("--min-kill-rate", type=float, default=0.8)
+    p_tb.add_argument("--dry-run-mutants", action="store_true", help="List mutations without running a simulator")
+    p_tb.add_argument("--testbench", nargs="+", help="Trusted testbench sources for simulation")
+    p_tb.add_argument("--simulator", choices=["verilator", "icarus"], help="RTL simulator backend")
+    p_tb.add_argument("--tool-root", help="EDA toolchain directory")
+    p_tb.add_argument("--top", help="Testbench top module")
+    p_tb.set_defaults(func=_cmd_audit_tb)
 
     return parser
 

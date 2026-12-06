@@ -591,3 +591,48 @@ def render_rank_html(ranked: dict[str, Any], *, title: str | None = None) -> str
         f"<tbody>{''.join(rows_html)}</tbody></table></div>"
     )
     return _html_shell(heading, "\n".join(parts))
+
+
+def _mutation_summary(result: dict[str, Any]) -> tuple[str, str]:
+    rate = result.get("kill_rate")
+    badge = f"Kill rate {rate:.0%}" if rate is not None else "Kill rate unavailable"
+    counts = result.get("counts", {})
+    summary = ", ".join(f"{key.replace('_', ' ')} {counts.get(key, 0)}"
+                        for key in ("killed", "survived", "compile_error", "timeout"))
+    return badge, summary
+
+
+def _mutation_rows(result: dict[str, Any]):
+    for mutant in result.get("mutants", ()):
+        yield (mutant["mutant_id"], f"{mutant['source']}:{mutant['line']}", mutant["kind"],
+               mutant.get("status", "PREVIEW"), mutant.get("detail") or "", mutant["diff"])
+
+
+def render_mutation_markdown(result: dict[str, Any], *, title: str | None = None) -> str:
+    """Render a standalone Markdown mutation report."""
+    title = title or "Testbench mutation audit"
+    badge, summary = _mutation_summary(result)
+
+    def cell(value: Any) -> str:
+        return _esc(value).replace("|", r"\|").replace("\r", "").replace("\n", "<br>")
+
+    lines = [f"# {cell(title)}", "", f"**{cell(result['status'])} · {badge}**", "", summary, "",
+             "| Mutant | Location | Mutation | Outcome | Detail |",
+             "| --- | --- | --- | --- | --- |"]
+    for *fields, _diff in _mutation_rows(result):
+        lines.append("| " + " | ".join(map(cell, fields)) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def render_mutation_html(result: dict[str, Any], *, title: str | None = None) -> str:
+    """Render an escaped, self-contained HTML mutation report."""
+    title = title or "Testbench mutation audit"
+    badge, summary = _mutation_summary(result)
+    rows = []
+    for *fields, diff in _mutation_rows(result):
+        cells = "".join(f"<td>{_esc(field)}</td>" for field in fields)
+        rows.append(f"<tr>{cells}<td><details><summary>Diff</summary><pre>{_esc(diff)}</pre></details></td></tr>")
+    header = "".join(f"<th>{name}</th>" for name in ("Mutant", "Location", "Mutation", "Outcome", "Detail", "Diff"))
+    return _html_shell(title, f'<section class="card"><h1>{_esc(title)}</h1>'
+                       f'<p>{_status_badge(result["status"])} {_status_badge(badge)}</p><p>{_esc(summary)}</p>'
+                       f'<table><thead><tr>{header}</tr></thead><tbody>{"".join(rows)}</tbody></table></section>')
