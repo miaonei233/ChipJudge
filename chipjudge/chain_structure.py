@@ -29,6 +29,7 @@ Capabilities:
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -650,7 +651,45 @@ def _collect_assignments_and_insts(
     walk_stmt(mod_node, "combinational", frozenset())
 
 
+class StructuralBackend(ABC):
+    """Build a signal dependency graph from one or more RTL sources."""
+
+    @property
+    @abstractmethod
+    def backend_name(self) -> str:
+        """Return the backend identifier."""
+
+    @abstractmethod
+    def build_graph(
+        self, rtl_sources: Sequence[tuple[str, str]] | Sequence[str | Path], *,
+        include_dirs: Sequence[str | Path] = (), defines: Sequence[str] = (),
+    ) -> SignalDependencyGraph:
+        """Extract the graph for files or logical name and source pairs."""
+
+
+class SlangStructuralBackend(StructuralBackend):
+    """Extract structural evidence using the optional pyslang AST frontend."""
+
+    backend_name = "slang"
+
+    def build_graph(
+        self, rtl_sources: Sequence[tuple[str, str]] | Sequence[str | Path], *,
+        include_dirs: Sequence[str | Path] = (), defines: Sequence[str] = (),
+    ) -> SignalDependencyGraph:
+        return _build_slang_graph(rtl_sources, include_dirs=include_dirs, defines=defines)
+
+
 def build_signal_graph(
+    rtl_sources: Sequence[tuple[str, str]] | Sequence[str | Path],
+    *,
+    include_dirs: Sequence[str | Path] = (),
+    defines: Sequence[str] = (),
+) -> SignalDependencyGraph:
+    """Build a signal dependency graph using the default Slang backend."""
+    return SlangStructuralBackend().build_graph(rtl_sources, include_dirs=include_dirs, defines=defines)
+
+
+def _build_slang_graph(
     rtl_sources: Sequence[tuple[str, str]] | Sequence[str | Path],
     *,
     include_dirs: Sequence[str | Path] = (),

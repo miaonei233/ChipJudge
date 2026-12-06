@@ -47,6 +47,7 @@ from .chain_structure import (
     verify_patch_signal_alignment,
 )
 from .chain_temporal import open_waveform, verify_causal_chain_temporal
+from .fsdb_adapter import FsdbSliceWaveformBackend
 from .mutation_audit import _select_mutants, _source_texts, audit_testbench, make_simulation_runner
 from .patch_judge import apply_patch, hashes
 from .provenance import evaluate_bundle
@@ -256,6 +257,18 @@ def _merge_task_and_args(args: argparse.Namespace) -> dict[str, Any]:
     if getattr(args, "tool_root", None):
         cfg["tool_root"] = Path(args.tool_root).resolve()
 
+    cfg["fsdb_index"] = getattr(args, "fsdb_index", None)
+    cfg["ref_fsdb_index"] = getattr(args, "ref_fsdb_index", None)
+    reader = getattr(args, "fsdb_reader", None)
+    cfg["fsdb_reader"] = [reader, *args.fsdb_reader_arg] if reader else []
+    cfg["fsdb_timeout"] = getattr(args, "fsdb_timeout", 10.0)
+    if (cfg["fsdb_index"] and cfg["waveform"]) or (cfg["ref_fsdb_index"] and cfg["ref_waveform"]):
+        raise ValueError("Use either direct waveforms or an FSDB index per trace")
+    if (cfg["fsdb_index"] or cfg["ref_fsdb_index"]) and not reader:
+        raise RuntimeError("FSDB replay requires an explicitly configured --fsdb-reader")
+    if not (cfg["waveform"] or cfg["fsdb_index"]) and cfg["ref_fsdb_index"]:
+        raise ValueError("A faulty trace is required alongside the reference FSDB index")
+
     if not cfg["rtl"] and cfg["rtl_dir"] is not None:
         if cfg["spec"] and cfg["spec"].get("rtl"):
             cfg["rtl"] = [(cfg["rtl_dir"] / f).resolve() for f in cfg["spec"]["rtl"]]
@@ -408,14 +421,21 @@ def _evaluate_rca(
     # Engine 2: Dynamic waveform replay when waveform(s) supplied
     wave_paths = cfg.get("waveform") or []
     ref_paths = cfg.get("ref_waveform") or []
-    if wave_paths:
+    wave_index, ref_index = cfg.get("fsdb_index"), cfg.get("ref_fsdb_index")
+    if wave_paths or wave_index:
         with ExitStack() as stack:
-            w_backend = stack.enter_context(open_waveform(wave_paths if len(wave_paths) > 1 else wave_paths[0]))
-            ref_backend = (
-                stack.enter_context(open_waveform(ref_paths if len(ref_paths) > 1 else ref_paths[0]))
-                if ref_paths
-                else None
-            )
+            def open_trace(paths, index):
+                if index:
+                    backend = FsdbSliceWaveformBackend.from_manifest(
+                        index, reader_command=cfg["fsdb_reader"], timeout=cfg["fsdb_timeout"])
+                elif paths:
+                    backend = open_waveform(paths)
+                else:
+                    return None
+                return stack.enter_context(backend)
+
+            w_backend = open_trace(wave_paths, wave_index)
+            ref_backend = open_trace(ref_paths, ref_index)
             ct = verify_causal_chain_temporal(w_backend, validated_chain, ref_backend=ref_backend)
         clean_ct = _sanitize_temporal(ct)
         if ct["status"] == "SUPPORTED":
@@ -878,6 +898,14 @@ def _add_common_task_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--report-html", help="Write offline single-file HTML audit report to path")
 
 
+def _add_fsdb_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--fsdb-index", help="JSON index of faulty FSDB slices")
+    parser.add_argument("--ref-fsdb-index", help="JSON index of reference FSDB slices")
+    parser.add_argument("--fsdb-reader", help="Executable for the FSDB JSON reader adapter")
+    parser.add_argument("--fsdb-reader-arg", action="append", default=[], help="Repeatable reader argument")
+    parser.add_argument("--fsdb-timeout", type=float, default=10.0, help="Timeout per reader call in seconds")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="chipjudge",
@@ -888,6 +916,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 1. verify-rca
     p_rca = sub.add_parser("verify-rca", help="Verify a v2 causal_chain RCA report (Engine 1 AST + Engine 2 Waveform)")
     _add_common_task_args(p_rca)
+    _add_fsdb_args(p_rca)
     p_rca.add_argument("--answer", help="Path to v2 answer.json containing causal_chain")
     p_rca.add_argument("--bundle", help="Path to sealed Layer-1 RCA bundle directory")
     p_rca.add_argument("--waveform", nargs="+", help="Faulty waveform file(s) (.vcd / .fst / split slices)")
@@ -912,6 +941,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 3. audit
     p_audit = sub.add_parser("audit", help="Unified single-submission judge (RCA + Patch + Signal Alignment -> L0..L3)")
     _add_common_task_args(p_audit)
+    _add_fsdb_args(p_audit)
     p_audit.add_argument("--answer", help="Path to v2 answer.json containing causal_chain")
     p_audit.add_argument("--bundle", help="Path to sealed Layer-1 RCA bundle directory")
     p_audit.add_argument("--patch", help="Path to unified diff RTL patch file")

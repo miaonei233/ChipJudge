@@ -16,6 +16,8 @@
 from .chain_schema import EDGE_KINDS, validate_causal_chain
 from .chain_structure import (
     SignalDependencyGraph,
+    SlangStructuralBackend,
+    StructuralBackend,
     analyze_rtl_ast_safety,
     build_signal_graph,
     extract_patch_modified_signals,
@@ -37,6 +39,7 @@ from .chain_temporal import (
     values_match,
     verify_causal_chain_temporal,
 )
+from .fsdb_adapter import FsdbSliceWaveformBackend
 from .mutation_audit import audit_testbench, generate_rtl_mutants, make_simulation_runner
 from .patch_judge import (
     SAFE_SYSTEM_FUNCTIONS,
@@ -74,9 +77,12 @@ __all__ = [
     "EXIT_PASS",
     "EXIT_REJECT",
     "EXIT_TOOL_ERROR",
+    "FsdbSliceWaveformBackend",
     "FstWaveformBackend",
     "SAFE_SYSTEM_FUNCTIONS",
     "SignalDependencyGraph",
+    "SlangStructuralBackend",
+    "StructuralBackend",
     "SplitTimeIndexedBackend",
     "TIE_POLICIES",
     "VcdWaveformBackend",
