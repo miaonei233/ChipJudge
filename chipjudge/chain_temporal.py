@@ -357,20 +357,9 @@ class FstWaveformBackend(WaveformBackend):
         else:
             self._tmp_holder = TemporaryDirectory(prefix="chipjudge_fst_")
             tmp_str = self._tmp_holder.name
-        # pylibfst's C backend calls GetTempFileName using TMP/TEMP on Windows.
-        prev_tmp, prev_temp = os.environ.get("TMP"), os.environ.get("TEMP")
-        os.environ["TMP"] = tmp_str
-        os.environ["TEMP"] = tmp_str
-        try:
-            self._ctx = pylibfst.lib.fstReaderOpen(str(self.path).encode("utf-8"))
-        finally:
-            if prev_tmp is not None:
-                os.environ["TMP"] = prev_tmp
-            if prev_temp is not None:
-                os.environ["TEMP"] = prev_temp
-        if self._ctx == pylibfst.ffi.NULL:
-            self.close()
-            raise OSError(f"Failed to open FST waveform: {self.path}")
+        self._scratch = tmp_str
+        self._last_point: int | None = None
+        self._ctx = self._open_reader()
 
         exp = int(pylibfst.lib.fstReaderGetTimescale(self._ctx))
         # timescale is 10^exp seconds -> in ns it is 10^(exp + 9)
@@ -381,6 +370,23 @@ class FstWaveformBackend(WaveformBackend):
         self._path_to_handle: dict[str, int] = {
             _canonical_path(name): int(handle) for name, handle in raw_sigs.items()
         }
+
+    def _open_reader(self) -> Any:
+        # The native backend uses these variables for scratch files on Windows.
+        previous = {key: os.environ.get(key) for key in ("TMP", "TEMP")}
+        os.environ.update(dict.fromkeys(previous, self._scratch))
+        try:
+            handle = pylibfst.lib.fstReaderOpen(str(self.path).encode("utf-8"))
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        if handle == pylibfst.ffi.NULL:
+            self.close()
+            raise OSError(f"Failed to open FST waveform: {self.path}")
+        return handle
 
     def close(self) -> None:
         ctx = getattr(self, "_ctx", None)
@@ -411,6 +417,13 @@ class FstWaveformBackend(WaveformBackend):
         if bounds is not None and (t < bounds[0] or t > bounds[1]):
             return None
         raw_t = int(t / self._unit_ns)
+        if self._last_point is not None and raw_t < self._last_point:
+            # A backward query can leave fstapi's point-lookup cache at the
+            # previous block. Reopen it before replaying an earlier timestamp.
+            pylibfst.lib.fstReaderClose(self._ctx)
+            self._ctx = pylibfst.ffi.NULL
+            self._ctx = self._open_reader()
+        self._last_point = raw_t
         buf = pylibfst.ffi.new("char[]", 1024)
         res = pylibfst.lib.fstReaderGetValueFromHandleAtTime(self._ctx, raw_t, handle, buf)
         if res == pylibfst.ffi.NULL:

@@ -494,7 +494,9 @@ def _evaluate_rca(
     if wave_paths or wave_index:
         with ExitStack() as stack:
             def open_trace(paths, index):
-                if index:
+                if isinstance(index, FsdbSliceWaveformBackend):
+                    backend = index
+                elif index:
                     backend = FsdbSliceWaveformBackend.from_manifest(
                         index, reader_command=cfg["fsdb_reader"], timeout=cfg["fsdb_timeout"])
                 elif paths:
@@ -551,7 +553,7 @@ def _evaluate_patch(
     work_out: Path | None = None,
     yosys_skip: bool = False,
     require_valid_syntax: bool = False,
-    source_policy: Callable[[str], None] | None = None,
+    source_policy: Callable[[str, str], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Run AST+text anti-cheat guard, optional signal alignment, and optional simulation."""
     if patch_path is None:
@@ -600,7 +602,10 @@ def _evaluate_patch(
                 path = stage / rel
                 if not path.is_file():
                     continue
-                tree, _ = _parse_syntax_tree(path.read_text(encoding="utf-8-sig"), name=rel)
+                tree, _ = _parse_syntax_tree(
+                    path.read_text(encoding="utf-8-sig"), name=rel,
+                    include_dirs=cfg.get("include_dirs") or (), defines=cfg.get("defines") or (),
+                )
                 if any(diag.isError() for diag in tree.diagnostics):
                     return (
                         {"status": "BLOCKED", "error": "RTL_SYNTAX_ERROR", "source": rel},

@@ -31,6 +31,8 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections import Counter, defaultdict, deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 import re
@@ -147,6 +149,19 @@ def _source_line_span(sm: Any, node: Any) -> tuple[int, int]:
     return start_line, end_line
 
 
+_STAGED_SOURCE_ROOT: ContextVar[Path | None] = ContextVar("staged_source_root", default=None)
+
+
+@contextmanager
+def _staged_source_root(root: Path):
+    """Give each local parse in a workspace request its staged file origin."""
+    token = _STAGED_SOURCE_ROOT.set(root)
+    try:
+        yield
+    finally:
+        _STAGED_SOURCE_ROOT.reset(token)
+
+
 def _parse_syntax_tree(
     source_text: str,
     *,
@@ -160,14 +175,18 @@ def _parse_syntax_tree(
     sm = SourceManager()
     pp = PreprocessorOptions()
     inc_paths = [Path(d).resolve().as_posix() for d in include_dirs if Path(d).is_dir()]
+    source_root = _STAGED_SOURCE_ROOT.get()
     for inc in inc_paths:
         sm.addUserDirectories(inc)
+        if source_root is not None:
+            sm.addSystemDirectories(inc)
     if inc_paths:
         pp.additionalIncludePaths = inc_paths
     if defines:
         pp.predefines = list(defines)
     bag = Bag([pp])
-    tree = SyntaxTree.fromText(source_text, sm, name, "", bag)
+    origin = str(source_root / name) if source_root is not None else ""
+    tree = SyntaxTree.fromText(source_text, sm, name, origin, bag)
     return tree, sm
 
 

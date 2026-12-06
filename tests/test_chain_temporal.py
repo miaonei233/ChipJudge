@@ -369,6 +369,10 @@ class Engine2TemporalUnitTests(unittest.TestCase):
             self.assertIsNotNone(div)
             assert div is not None
             self.assertEqual(div["time_ns"], 30.0)
+            # RCA reads the violation point before seeking back for divergence.
+            self.assertEqual(flt.value_at("tb_counter.u_dut.cnt", 30), "00000101")
+            div_after_rewind = first_divergence_ns(ref, flt, "tb_counter.u_dut.cnt")
+            self.assertEqual(div_after_rewind, div)
 
 
 if __name__ == "__main__":

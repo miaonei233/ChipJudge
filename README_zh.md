@@ -39,6 +39,25 @@ chipjudge audit-tb --task task.json --dry-run-mutants
 
 原生 FST 回放可安装 `fst` extra。任务模板附带强、弱测试台。安装 Icarus 后，可在任务目录运行 `chipjudge audit-tb --task task.json --simulator icarus --keep-logs counter-logs`，日志目录需为新目录。摘要包含脱敏的错误片段，工具或环境故障返回退出码 `4`。
 
+### RTL 编译文件列表
+
+`verify-rca`、`judge-patch`、`audit` 和 `audit-tb` 均支持 `-f`，可重复传入。任务配置也可用 `"filelist"` 指定一个路径或路径数组，路径相对于 `task.json`。
+
+```text
+# filelist.f
++incdir+rtl/include+vendor/include
++define+SYNTHESIS
+-f vendor/cores.f
+"rtl/counter.sv"
+```
+
+```bash
+chipjudge verify-rca -f filelist.f --answer answer.json --waveform traces/fault.fst --ref-waveform traces/reference.fst
+chipjudge audit --task task.json -f filelist.f --answer answer.json --patch fix.patch --guard-only
+```
+
+每份列表中的路径以该列表所在目录为基准。ChipJudge 按首次出现顺序合并 RTL、包含目录和宏定义，支持 `-I`、`-D`、注释及带引号的含空格路径。只忽略 `-sv` 和 `--sv`。遇到未知选项、路径缺失或循环引用时退出码为 3。
+
 ### 测试台变异充分性审计
 
 对公开 RTL 文件运行仅使用 AST 的变异预览。
@@ -80,7 +99,77 @@ python -B -X utf8 examples/demo_06_tb_mutation_audit.py --output-dir demo-report
 }
 ```
 
-服务提供 RCA 核验、静态补丁守卫、公开联合审计、排序和变异预览。将 RTL 文本放入 `rtl_sources`，键为相对文件名，并按工具需要提供 `causal_chain`、统一格式 `patch` 或可选 `waveform_vcd` 文本。变异预览接收 `source_text`，排序接收 `candidates` 数组。工具使用随请求提交的数据，并支持自包含的 Verilog 宏与指令。外部源文件指令（例如 `` `include ``）会被拒绝。静态补丁守卫在临时目录中调用 Git。详见[MCP 工具参数](chipjudge/mcp_server.py)。
+服务提供 RCA 核验、静态补丁守卫、公开联合审计、排序和变异预览。将 RTL 文本放入 `rtl_sources`，键为相对文件名，并按工具需要提供 `causal_chain`、统一格式 `patch` 或可选 `waveform_vcd` 文本。变异预览接收 `source_text`，排序接收 `candidates` 数组。内联模式使用随请求提交的数据，支持自包含的 Verilog 宏与指令。外部源文件指令（例如 `` `include ``）会被拒绝。静态补丁守卫在临时目录中调用 Git。详见[MCP 工具参数](chipjudge/mcp_server.py)。
+
+#### 使用 VCD 或 FST 的只读工作区
+
+使用原生 FST 时安装 `chipjudge[ast,fst]`，只使用 VCD 时安装 `chipjudge[ast]` 即可。让 MCP 客户端从芯片仓库根目录启动进程，或在服务启动配置中将 `.` 换成仓库目录。
+
+```json
+{
+  "mcpServers": {
+    "chipjudge": {
+      "command": "chipjudge-mcp",
+      "args": ["--workspace", "."]
+    }
+  }
+}
+```
+
+以下是 `chipjudge_verify_rca` 的调用参数示例。请按实际 RTL 和波形调整信号、源文件锚点及时间戳。
+
+```json
+{
+  "filelist": "filelist.f",
+  "waveform_paths": ["traces/fault.fst"],
+  "ref_waveform_paths": ["traces/reference.fst"],
+  "causal_chain": {
+    "faulty_driver": {"source": "rtl/counter.sv", "module": "counter", "line_start": 3, "line_end": 3, "driven_signal": "cnt"},
+    "hops": [
+      {"from_signal": "rst_n", "from_time_ns": 25, "from_value": 1,
+       "to_signal": "cnt", "to_time_ns": 30, "to_value": 5, "edge_kind": "sequential"}
+    ],
+    "violation": {"signal": "cnt", "time_ns": 30, "actual": 5, "expected": 2}
+  }
+}
+```
+
+也可以传入 `rtl_files`、`include_dirs` 和 `defines` 数组。调用 `chipjudge_audit_public` 时，添加 `"patch_path": "fix.patch"` 或内联 `patch`，并可用 `"allowed_rtl": ["rtl/counter.sv"]` 限定补丁范围。`chipjudge_judge_patch_guard` 接收相同的补丁参数。变异预览可传入 `"source_path": "rtl/counter.sv"`。
+
+工具参数中的路径相对于工作区。路径检查覆盖嵌套文件列表、FSDB 切片、Verilog 字面量包含文件和符号链接目标。双引号包含语句从源文件目录和配置的包含目录查找，尖括号包含语句从配置的包含目录查找。ChipJudge 将 RTL、头文件和补丁暂存在工作区之外的临时目录。系统临时目录需位于工作区外。补丁目标必须是本次选中的 RTL 源文件，且不能同时作为本次审计的包含文件。
+
+#### Synopsys Verdi FSDB
+
+使用 [Verdi FSDB 读取器模板](examples/fsdb_verdi_reader_template.py)，并将 `fsdbreport` 加入 PATH。以下配置假定客户端从能通过 `examples/fsdb_verdi_reader_template.py` 访问模板的目录启动。可按实际部署位置和波形信号调整模板参数及信号列表。
+
+```json
+{
+  "mcpServers": {
+    "chipjudge": {
+      "command": "chipjudge-mcp",
+      "args": [
+        "--workspace", ".",
+        "--fsdb-reader", "python",
+        "--fsdb-reader-arg=examples/fsdb_verdi_reader_template.py",
+        "--fsdb-reader-arg=--signal",
+        "--fsdb-reader-arg=tb_counter.u_dut.cnt",
+        "--fsdb-timeout", "10.0"
+      ]
+    }
+  }
+}
+```
+
+用 `"fsdb_index": "traces/fault.json"` 替换 `waveform_paths`。有参考波形时，用 `"ref_fsdb_index": "traces/reference.json"` 替换 `ref_waveform_paths`。索引中的切片路径相对于索引文件，且须位于工作区内。
+
+```json
+[
+  {"path": "fault-000.fsdb", "t_start_ns": 0, "t_end_ns": 20},
+  {"path": "fault-001.fsdb", "t_start_ns": 20, "t_end_ns": 40}
+]
+```
+
+读取器程序、固定参数和超时由服务启动者配置。请绑定受信任的只读读取器。单测使用离线 `fsdbreport` 桩验证该模板。
 
 ## v2 命令行用法
 

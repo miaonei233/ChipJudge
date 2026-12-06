@@ -442,7 +442,7 @@ def apply_patch(
     check_rtl_safety: bool = True,
     _publish_to: Path | None = None,
     _expected_inputs: dict[str, str] | None = None,
-    _source_policy: Callable[[str], None] | None = None,
+    _source_policy: Callable[[str, str], None] | None = None,
     _include_dirs: Sequence[str | Path] = (),
     _defines: Sequence[str] = (),
 ) -> str | None:
@@ -546,8 +546,8 @@ def apply_patch(
                 except UnicodeError:
                     return "INVALID_PATCH"
                 if _source_policy is not None:
-                    _source_policy(before_text)
-                    _source_policy(after_text)
+                    _source_policy(name, before_text)
+                    _source_policy(name, after_text)
                 file_violations = scan_rtl_diff_safety(
                     before_text,
                     after_text,

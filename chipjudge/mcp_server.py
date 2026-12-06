@@ -15,15 +15,21 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import json
+from math import isfinite
+import os
 from pathlib import Path
 import re
 import sys
-from tempfile import TemporaryDirectory
-from typing import Any, TextIO
+from tempfile import TemporaryDirectory, gettempdir
+from typing import Any, Sequence, TextIO
 
 from . import __version__
-from .chain_structure import has_pyslang
+from ._mcp_workspace import (
+    Workspace, WorkspaceInputError, WorkspaceRtl, path_list, read_workspace_rtl, require_inline_directives,
+)
+from .chain_structure import _staged_source_root, has_pyslang
 from .cli import _compute_unified_verdict, _evaluate_patch, _evaluate_rca, _extract_ranker_candidates
 from .mutation_audit import generate_rtl_mutants
 from .ranker import rank_candidates
@@ -52,6 +58,34 @@ _TOOLS = {
         {"source_text": _TEXT, "filename": _TEXT, "max_mutants": {"type": "integer", "minimum": 0}},
         ("source_text",)),
 }
+_STRINGS = {"type": "array", "items": _TEXT}
+_WAVE_FIELDS = {
+    "waveform_paths": _STRINGS, "ref_waveform_paths": _STRINGS,
+    "fsdb_index": _TEXT, "ref_fsdb_index": _TEXT,
+}
+_WORKSPACE_RTL = {
+    "rtl_files": _STRINGS, "filelist": {"oneOf": [_TEXT, _STRINGS]},
+    "include_dirs": _STRINGS, "defines": _STRINGS,
+}
+_WORKSPACE_PATCH = {"patch_path": _TEXT, "allowed_rtl": _STRINGS}
+_WORKSPACE_FIELDS = {
+    "chipjudge_verify_rca": {**_WORKSPACE_RTL, **_WAVE_FIELDS},
+    "chipjudge_judge_patch_guard": {**_WORKSPACE_RTL, **_WAVE_FIELDS, **_WORKSPACE_PATCH},
+    "chipjudge_audit_public": {**_WORKSPACE_RTL, **_WAVE_FIELDS, **_WORKSPACE_PATCH},
+    "chipjudge_list_mutants": {"source_path": _TEXT},
+}
+_WORKSPACE_KEYS = frozenset(key for fields in _WORKSPACE_FIELDS.values() for key in fields)
+_ALTERNATIVES = {
+    "rtl_sources": ("rtl_sources", "rtl_files", "filelist"),
+    "patch": ("patch", "patch_path"),
+    "source_text": ("source_text", "source_path"),
+}
+_FRAGMENT_CONFLICTS = (
+    ("rtl_sources", "rtl_files"), ("rtl_sources", "filelist"), ("patch", "patch_path"),
+    ("source_text", "source_path"), ("source_path", "filename"),
+    ("waveform_vcd", "waveform_paths"), ("waveform_vcd", "fsdb_index"),
+    ("waveform_paths", "fsdb_index"), ("ref_waveform_paths", "ref_fsdb_index"),
+)
 _FILENAME = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:v|sv)")
 
 
@@ -65,26 +99,55 @@ class _RpcError(Exception):
         self.code = code
 
 
-def _tools_list() -> list[dict[str, Any]]:
+def _tool_contract(name: str, workspace: Workspace | None) -> dict[str, Any]:
+    _, properties, required = _TOOLS[name]
+    alternatives = [key for key in required if workspace is not None and key in _ALTERNATIVES]
+    contract = {
+        "type": "object",
+        "properties": {**properties, **(_WORKSPACE_FIELDS.get(name, {}) if workspace else {})},
+        "required": [key for key in required if key not in alternatives],
+        "additionalProperties": False,
+    }
+    if alternatives:
+        contract["allOf"] = [
+            {"anyOf": [{"required": [choice]} for choice in _ALTERNATIVES[key]]} for key in alternatives
+        ]
+    return contract
+
+
+def _tools_list(workspace: Workspace | None) -> list[dict[str, Any]]:
     return [
-        {"name": name, "description": description,
-         "inputSchema": {"type": "object", "properties": properties, "required": list(required),
-                         "additionalProperties": False},
+        {"name": name, "description": description, "inputSchema": _tool_contract(name, workspace),
          "annotations": {"readOnlyHint": True, "openWorldHint": False}}
-        for name, (description, properties, required) in _TOOLS.items()
+        for name, (description, _, _) in _TOOLS.items()
     ]
 
 
-def _validate_arguments(name: str, args: Any) -> dict[str, Any]:
+def _validate_arguments(name: str, args: Any, workspace: Workspace | None) -> dict[str, Any]:
     if name not in _TOOLS:
         raise _RpcError(-32602, "Unknown tool")
-    _, properties, required = _TOOLS[name]
-    if not isinstance(args, dict) or not set(required) <= args.keys() or not args.keys() <= properties.keys():
+    if not isinstance(args, dict):
+        raise _RpcError(-32602, "Tool arguments must be an object")
+    if workspace is None and _WORKSPACE_KEYS & args.keys():
+        raise _RpcError(-32602, "Workspace arguments require starting chipjudge-mcp with --workspace")
+    contract = _tool_contract(name, workspace)
+    properties = contract["properties"]
+    if not set(contract["required"]) <= args.keys() or not args.keys() <= properties.keys():
         raise _RpcError(-32602, "Tool arguments have missing or unexpected fields")
+    for constraint in contract.get("allOf", []):
+        if not any(choice["required"][0] in args for choice in constraint["anyOf"]):
+            raise _RpcError(-32602, "Tool arguments are missing an input source")
+    for first, second in _FRAGMENT_CONFLICTS:
+        if first in args and second in args:
+            raise _RpcError(-32602, f"Supply only one of {first} and {second}")
     types = {"object": dict, "string": str, "array": list, "integer": int}
     for key, value in args.items():
-        if type(value) is not types[properties[key]["type"]]:
+        if key == "filelist":
+            path_list(value)
+        elif type(value) is not types[properties[key]["type"]]:
             raise _RpcError(-32602, f"Invalid type for {key}")
+        elif workspace is not None and key in _WORKSPACE_KEYS and isinstance(value, list):
+            path_list(value)
     rtl = args.get("rtl_sources")
     if rtl is not None and (not rtl or not all(
         _FILENAME.fullmatch(path) and isinstance(text, str) for path, text in rtl.items()
@@ -99,82 +162,148 @@ def _validate_arguments(name: str, args: Any) -> dict[str, Any]:
     return args
 
 
-_SAFE_DIRECTIVES = {
-    "timescale", "default_nettype", "resetall", "celldefine", "endcelldefine",
-    "define", "undef", "ifdef", "ifndef", "elsif", "else", "endif",
-}
-_NON_CODE = re.compile(r'//[^\r\n]*|/\*[\s\S]*?(?:\*/|\Z)|"(?:\\[\s\S]|[^"\\])*"')
-_PREPROCESSOR_TOKEN = re.compile(r"\x60\s*([A-Za-z_][A-Za-z0-9_$]*)?")
+def _redact_paths(value: Any, *roots: Path) -> Any:
+    """Remove server-controlled absolute path prefixes from tool output."""
+    spellings = {variant for root in roots for variant in (str(root), root.as_posix(), str(root).replace("/", "\\"))}
+    pattern = re.compile("|".join(map(re.escape, sorted(spellings, key=len, reverse=True))), re.IGNORECASE)
+
+    def scrub(item: Any) -> Any:
+        if isinstance(item, str):
+            return pattern.sub("<local>", item)
+        if isinstance(item, list):
+            return [scrub(part) for part in item]
+        if isinstance(item, dict):
+            return {scrub(key): scrub(part) for key, part in item.items()}
+        return item
+
+    return scrub(value)
 
 
-def _require_safe_directives(text: str) -> None:
-    """Allow self-contained preprocessing while excluding external directives."""
-    for source in (text, re.sub(r"\\\r?\n", "", text)):
-        code = _NON_CODE.sub(" ", source)
-        defined = set(re.findall(r"\x60\s*define\s+([A-Za-z_][A-Za-z0-9_$]*)", code))
-        for token in _PREPROCESSOR_TOKEN.finditer(code):
-            word = token.group(1)
-            if (word in {"include", "line", "pragma", "begin_keywords", "end_keywords"}
-                    or word not in _SAFE_DIRECTIVES | defined):
-                raise _RpcError(-32602, "Disallowed or unresolved Verilog preprocessor directive")
+def _inline_patch_policy(_filename: str, text: str) -> None:
+    require_inline_directives(text)
 
 
-def _public_audit(name: str, args: dict[str, Any]) -> dict[str, Any]:
-    sources = args["rtl_sources"]
-    for text in sources.values():
-        _require_safe_directives(text)
-    if not has_pyslang():
-        raise _MissingAst
+def _workspace_cfg(args: dict[str, Any], workspace: Workspace, stage: Path) -> tuple[dict[str, Any], WorkspaceRtl]:
+    paths = [workspace.path(name) for name in args.get("rtl_files", ())]
+    paths_from_lists, includes, defines = workspace.filelists(path_list(args.get("filelist", [])))
+    includes.extend(workspace.path(name, directory=True) for name in args.get("include_dirs", ()))
+    defines.extend(args.get("defines", ()))
+    staged = WorkspaceRtl(workspace, stage, list(dict.fromkeys(includes)), list(dict.fromkeys(defines)))
+    sources = args.get("rtl_sources")
+    if sources is None:
+        unique = dict.fromkeys([*paths, *paths_from_lists])
+        sources = {path.relative_to(workspace.root).as_posix(): read_workspace_rtl(path) for path in unique}
+    if not sources:
+        raise WorkspaceInputError("No RTL sources were provided")
+    allowed = list(sources)
+    if "allowed_rtl" in args:
+        allowed = list(dict.fromkeys(workspace.path(name).relative_to(workspace.root).as_posix()
+                                     for name in args["allowed_rtl"]))
+        if not set(allowed) <= sources.keys():
+            raise WorkspaceInputError("allowed_rtl must select from the staged RTL sources")
 
-    with TemporaryDirectory(prefix="chipjudge-mcp-") as folder:
-        root = Path(folder)
+    cfg = {
+        "rtl_dir": stage, "rtl": staged.stage_sources(sources), "allowed_rtl": allowed,
+        "include_dirs": staged.include_dirs, "defines": staged.defines,
+        "waveform": workspace.waves(args.get("waveform_paths", [])),
+        "ref_waveform": workspace.waves(args.get("ref_waveform_paths", [])),
+        "fsdb_index": workspace.fsdb(args["fsdb_index"]) if "fsdb_index" in args else None,
+        "ref_fsdb_index": workspace.fsdb(args["ref_fsdb_index"]) if "ref_fsdb_index" in args else None,
+    }
+    if (cfg["ref_waveform"] or cfg["ref_fsdb_index"]) and not (
+        cfg["waveform"] or cfg["fsdb_index"] or "waveform_vcd" in args
+    ):
+        raise WorkspaceInputError("A faulty waveform is required alongside the reference trace")
+    return cfg, staged
+
+
+def _public_audit(name: str, args: dict[str, Any], workspace: Workspace | None) -> dict[str, Any]:
+    with TemporaryDirectory(prefix="chipjudge-mcp-") as folder, ExitStack() as stack:
+        root = Path(folder).resolve()
         rtl_dir = root / "rtl"
-        paths = []
-        for filename, text in sources.items():
-            path = rtl_dir / filename
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("xb") as output:
-                output.write(text.encode("utf-8"))
-            paths.append(path)
-        waves = []
+        if workspace is not None and _WORKSPACE_KEYS & args.keys():
+            cfg, staged = _workspace_cfg(args, workspace, rtl_dir)
+            stack.enter_context(_staged_source_root(rtl_dir))
+            policy = staged.patch_policy
+        else:
+            sources = args["rtl_sources"]
+            paths = []
+            for filename, text in sources.items():
+                require_inline_directives(text)
+                path = rtl_dir / filename
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("xb") as output:
+                    output.write(text.encode("utf-8"))
+                paths.append(path)
+            cfg = {"rtl_dir": rtl_dir, "rtl": paths, "allowed_rtl": list(sources), "waveform": []}
+            policy = _inline_patch_policy
+        if not has_pyslang():
+            raise _MissingAst
+
         if "waveform_vcd" in args:
             wave = root / "public.vcd"
             wave.write_text(args["waveform_vcd"], encoding="utf-8")
-            waves.append(wave)
+            cfg["waveform"] = [wave]
         patch = None
-        if "patch" in args:
+        if "patch" in args or "patch_path" in args:
             patch = root / "candidate.patch"
-            patch.write_bytes(args["patch"].encode("utf-8"))
-        cfg = {"rtl_dir": rtl_dir, "rtl": paths, "allowed_rtl": list(sources), "waveform": waves}
+            if workspace is not None and "patch_path" in args:
+                patch.write_bytes(workspace.path(args["patch_path"]).read_bytes())
+            else:
+                patch.write_bytes(args["patch"].encode("utf-8"))
         answer = {"causal_chain": args["causal_chain"]} if "causal_chain" in args else None
         rca, graph, chain, schema_error = _evaluate_rca(answer, None, cfg)
         guard, patch_verdict, alignment = _evaluate_patch(
             patch, cfg, guard_only=True, graph=graph, validated_chain=chain, require_valid_syntax=True,
-            source_policy=_require_safe_directives,
+            source_policy=policy,
         )
         guard.pop("issues", None)  # Internal tool logs can contain scratch paths.
-        return _compute_unified_verdict(
+        result = _compute_unified_verdict(
             command=name.removeprefix("chipjudge_"), task_id="public", candidate_id="candidate",
             rca_verdict=rca, patch_guard=guard, patch_verdict=patch_verdict, signal_alignment=alignment,
             raw_answer=answer, bundle_profile=None, validated_chain=chain, schema_error=schema_error, elapsed_s=0,
         )
+        return _redact_paths(result, root, workspace.root, Path(gettempdir()).resolve()) if workspace else result
 
 
-def _call_tool(params: dict[str, Any]) -> dict[str, Any]:
+def _list_mutants(args: dict[str, Any], workspace: Workspace | None) -> dict[str, Any]:
+    if workspace is not None and "source_path" in args:
+        path = workspace.path(args["source_path"])
+        source = path.read_text(encoding="utf-8-sig")
+        filename = path.relative_to(workspace.root).as_posix()
+        with TemporaryDirectory(prefix="chipjudge-mcp-") as folder:
+            root = Path(folder).resolve()
+            staged = WorkspaceRtl(workspace, root, [], [])
+            staged.stage_sources({filename: source})
+            if not has_pyslang():
+                raise _MissingAst
+            with _staged_source_root(root):
+                mutants = generate_rtl_mutants(source, filename=filename, max_mutants=args.get("max_mutants", 12))
+            return _redact_paths({"mutants": mutants}, root, workspace.root)
+
+    require_inline_directives(args["source_text"])
+    if not has_pyslang():
+        raise _MissingAst
+    result = {"mutants": generate_rtl_mutants(**args)}
+    return _redact_paths(result, workspace.root) if workspace else result
+
+
+def _call_tool(params: dict[str, Any], workspace: Workspace | None) -> dict[str, Any]:
     name = params.get("name")
     if not isinstance(name, str) or not params.keys() <= {"name", "arguments", "_meta"}:
         raise _RpcError(-32602, "Expected a tool name and arguments")
-    args = _validate_arguments(name, params.get("arguments", {}))
     try:
+        args = _validate_arguments(name, params.get("arguments", {}), workspace)
         if name == "chipjudge_rank":
             result = rank_candidates(_extract_ranker_candidates(args["candidates"], "public"))
+            if workspace is not None:
+                result = _redact_paths(result, workspace.root, Path(gettempdir()).resolve())
         elif name == "chipjudge_list_mutants":
-            _require_safe_directives(args["source_text"])
-            if not has_pyslang():
-                raise _MissingAst
-            result = {"mutants": generate_rtl_mutants(**args)}
+            result = _list_mutants(args, workspace)
         else:
-            result = _public_audit(name, args)
+            result = _public_audit(name, args, workspace)
+    except WorkspaceInputError as exc:
+        raise _RpcError(-32602, str(exc)) from None
     except _MissingAst:
         return {"isError": True, "content": [
             {"type": "text", "text": 'AST support requires pyslang. Run pip install "chipjudge[ast]".'},
@@ -187,7 +316,8 @@ def _call_tool(params: dict[str, Any]) -> dict[str, Any]:
 
 
 class _Session:
-    def __init__(self) -> None:
+    def __init__(self, workspace: Workspace | None) -> None:
+        self.workspace = workspace
         self.initialized = False
         self.ready = False
 
@@ -227,7 +357,9 @@ class _Session:
         if method in {"tools/list", "tools/call"}:
             if not self.ready:
                 raise _RpcError(-32000, "Server has not been initialized")
-            return {"tools": _tools_list()} if method == "tools/list" else _call_tool(params)
+            if method == "tools/list":
+                return {"tools": _tools_list(self.workspace)}
+            return _call_tool(params, self.workspace)
         raise _RpcError(-32601, "Method not found")
 
 
@@ -239,9 +371,9 @@ def _invalid_constant(value: str) -> None:
     raise ValueError(f"Invalid JSON constant: {value}")
 
 
-def serve(source: TextIO, sink: TextIO) -> None:
+def serve(source: TextIO, sink: TextIO, *, workspace: Workspace | None = None) -> None:
     """Read one JSON-RPC message per line and flush each response."""
-    session = _Session()
+    session = _Session(workspace)
     for line in source:
         try:
             request = json.loads(line, parse_constant=_invalid_constant)
@@ -254,11 +386,36 @@ def serve(source: TextIO, sink: TextIO) -> None:
             sink.flush()
 
 
-def main() -> int:
-    argparse.ArgumentParser(description=__doc__).parse_args()
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace", type=Path, help="Read files from this local workspace")
+    parser.add_argument("--fsdb-reader", help="Executable for the server's trusted FSDB reader")
+    parser.add_argument("--fsdb-reader-arg", action="append", default=[], help="Fixed reader argument (repeatable)")
+    parser.add_argument("--fsdb-timeout", type=float, default=10.0, help="Reader timeout per query in seconds")
+    args = parser.parse_args(argv)
+    if not isfinite(args.fsdb_timeout) or args.fsdb_timeout <= 0:
+        parser.error("--fsdb-timeout must be finite and positive")
+    if args.fsdb_reader_arg and not args.fsdb_reader:
+        parser.error("--fsdb-reader-arg requires --fsdb-reader")
+    if args.fsdb_reader and args.workspace is None:
+        parser.error("--fsdb-reader requires --workspace")
+    workspace = None
+    if args.workspace is not None:
+        try:
+            root = args.workspace.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            parser.error("--workspace must name an existing directory")
+        if not root.is_dir():
+            parser.error("--workspace must name an existing directory")
+        configured_temp = [Path(os.environ[key]).resolve() for key in ("TMPDIR", "TEMP", "TMP")
+                           if os.environ.get(key)]
+        if any(path.is_relative_to(root) for path in configured_temp) or Path(gettempdir()).resolve().is_relative_to(root):
+            parser.error("The system temporary directory must be outside --workspace")
+        command = (args.fsdb_reader, *args.fsdb_reader_arg) if args.fsdb_reader else ()
+        workspace = Workspace(root, command, args.fsdb_timeout)
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
-    serve(sys.stdin, sys.stdout)
+    serve(sys.stdin, sys.stdout, workspace=workspace)
     return 0
 
 

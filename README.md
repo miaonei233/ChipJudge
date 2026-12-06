@@ -39,6 +39,25 @@ chipjudge audit-tb --task task.json --dry-run-mutants
 
 Add the `fst` extra for native FST replay. The generated task includes strong and weak simulator testbenches. With Icarus available, run `chipjudge audit-tb --task task.json --simulator icarus --keep-logs counter-logs` from the task directory. Use a new log directory. The summary includes short, path-redacted failure excerpts and exit `4` identifies simulator tool or environment failures.
 
+### RTL compiler file lists
+
+Use `-f` with `verify-rca`, `judge-patch`, `audit`, or `audit-tb`. Repeat the option for additional lists. A task can also specify a path or an array of paths in `"filelist"`, relative to its `task.json`.
+
+```text
+# filelist.f
++incdir+rtl/include+vendor/include
++define+SYNTHESIS
+-f vendor/cores.f
+"rtl/counter.sv"
+```
+
+```bash
+chipjudge verify-rca -f filelist.f --answer answer.json --waveform traces/fault.fst --ref-waveform traces/reference.fst
+chipjudge audit --task task.json -f filelist.f --answer answer.json --patch fix.patch --guard-only
+```
+
+Each list resolves paths relative to itself. ChipJudge merges RTL, include directories and defines in first-use order. It accepts `-I`, `-D`, comments and quotes for paths containing spaces. Only `-sv` and `--sv` are ignored. Unknown flags, missing paths and include cycles produce exit code 3.
+
 ### Testbench mutation audit
 
 Run an AST-only preview against a public RTL file.
@@ -80,7 +99,77 @@ With the AST extra installed, register the local `chipjudge-mcp` executable in y
 }
 ```
 
-The server offers RCA verification, static patch guarding, joint public auditing, ranking and mutation preview. Submit RTL text as a map of relative filenames to contents in `rtl_sources`, plus the tool's `causal_chain`, unified `patch` or optional `waveform_vcd` text as needed. Mutation preview takes `source_text`, and ranking takes a `candidates` array. Tools accept inline data and self-contained Verilog macros and directives. External source directives such as `` `include `` are rejected. Patch guarding uses Git in a temporary workspace. See the [MCP tool schemas](chipjudge/mcp_server.py).
+The server offers RCA verification, static patch guarding, joint public auditing, ranking and mutation preview. Submit RTL text as a map of relative filenames to contents in `rtl_sources`, plus the tool's `causal_chain`, unified `patch` or optional `waveform_vcd` text as needed. Mutation preview takes `source_text`, and ranking takes a `candidates` array. In inline mode, tools accept self-contained Verilog macros and directives. External source directives such as `` `include `` are rejected. Patch guarding uses Git in a temporary workspace. See the [MCP tool schemas](chipjudge/mcp_server.py).
+
+#### Read-only workspace with VCD or FST
+
+From the chip repository root, install `chipjudge[ast,fst]` for native FST support (`chipjudge[ast]` suffices for VCD). Start the MCP process with that repository as its working directory, or replace `.` with the repository directory in the server's launch configuration.
+
+```json
+{
+  "mcpServers": {
+    "chipjudge": {
+      "command": "chipjudge-mcp",
+      "args": ["--workspace", "."]
+    }
+  }
+}
+```
+
+Example arguments for `chipjudge_verify_rca`. Adjust the signals, anchor and timestamps to match your RTL and traces.
+
+```json
+{
+  "filelist": "filelist.f",
+  "waveform_paths": ["traces/fault.fst"],
+  "ref_waveform_paths": ["traces/reference.fst"],
+  "causal_chain": {
+    "faulty_driver": {"source": "rtl/counter.sv", "module": "counter", "line_start": 3, "line_end": 3, "driven_signal": "cnt"},
+    "hops": [
+      {"from_signal": "rst_n", "from_time_ns": 25, "from_value": 1,
+       "to_signal": "cnt", "to_time_ns": 30, "to_value": 5, "edge_kind": "sequential"}
+    ],
+    "violation": {"signal": "cnt", "time_ns": 30, "actual": 5, "expected": 2}
+  }
+}
+```
+
+You can also provide `rtl_files`, `include_dirs` and `defines` as arrays. For `chipjudge_audit_public`, add `"patch_path": "fix.patch"` or inline `patch` and optionally `"allowed_rtl": ["rtl/counter.sv"]`. The same patch inputs work with `chipjudge_judge_patch_guard`. Use `"source_path": "rtl/counter.sv"` for mutation preview.
+
+Tool paths are relative to the workspace. Resolution checks nested file lists, FSDB slices, literal Verilog includes and symlink targets. Quoted includes search the source directory and configured include directories. Angle-bracket includes use configured include directories. ChipJudge stages RTL, headers and patches in an external temporary directory. Keep the operating system's temporary directory outside the workspace. Patch targets must be selected RTL sources and cannot themselves serve as include headers in the audit.
+
+#### Synopsys Verdi FSDB
+
+Use the [Verdi FSDB reader template](examples/fsdb_verdi_reader_template.py) with `fsdbreport` on PATH. The following example assumes the MCP client starts in a directory containing the template at `examples/fsdb_verdi_reader_template.py`. Deploy it at a path accessible to the server operator and adjust the startup argument and signal catalog as needed.
+
+```json
+{
+  "mcpServers": {
+    "chipjudge": {
+      "command": "chipjudge-mcp",
+      "args": [
+        "--workspace", ".",
+        "--fsdb-reader", "python",
+        "--fsdb-reader-arg=examples/fsdb_verdi_reader_template.py",
+        "--fsdb-reader-arg=--signal",
+        "--fsdb-reader-arg=tb_counter.u_dut.cnt",
+        "--fsdb-timeout", "10.0"
+      ]
+    }
+  }
+}
+```
+
+Replace `waveform_paths` with `"fsdb_index": "traces/fault.json"` and, if available, `ref_waveform_paths` with `"ref_fsdb_index": "traces/reference.json"`. Paths in an index are relative to that index and must stay inside the workspace.
+
+```json
+[
+  {"path": "fault-000.fsdb", "t_start_ns": 0, "t_end_ns": 20},
+  {"path": "fault-001.fsdb", "t_start_ns": 20, "t_end_ns": 40}
+]
+```
+
+Only the server operator configures the executable, fixed arguments and timeout. Use a trusted, read-only reader. The test suite exercises the template with an offline `fsdbreport` stub.
 
 ## v2 CLI
 

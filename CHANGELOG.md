@@ -2,6 +2,9 @@
 
 ## Unreleased (0.3.0-dev)
 
+- Read nested RTL compiler file lists from CLI `-f` and task configurations, including their include directories and defines.
+- Add an opt-in read-only MCP workspace for relative RTL, patches, VCD/FST and FSDB indexes. Configure trusted Verdi readers at server startup.
+
 - Add `doctor` and `init-task` for capability discovery and a runnable counter task.
 - Preserve simulator failure excerpts and optional raw logs. Classify native startup failures as tool errors and use independent standard I/O pipes for Windows EDA tools.
 - Accept self-contained preprocessing in MCP audits and check staged RTL for external directives before parsing.
