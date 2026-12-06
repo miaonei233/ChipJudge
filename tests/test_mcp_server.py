@@ -432,3 +432,30 @@ class McpWorkspaceTests(unittest.TestCase):
         self.assertEqual(_result(replies[3])["patch_guard"]["status"], "PASSED")
         self.assertEqual(replies[4]["error"]["code"], -32602)
         self.assertEqual(self.snapshot(), before)
+
+    @unittest.skipUnless(has_pyslang(), "AST extra is required")
+    def test_stdio_workspace_mutants_with_preprocessor_options_and_include_boundary(self):
+        tick = chr(96)
+        source = (f'{tick}include <body.svh>\n{tick}ifdef ACTIVE\n' + SOURCE
+                  + f'{tick}endif\n')
+        self.put("rtl/dut.sv", source)
+        self.put("include/body.svh", "module header_module(input logic a,b, output logic y); assign y=a|b; endmodule\n")
+        self.put("rtl/escape.sv", source.replace("<body.svh>", "<../../outside.svh>"))
+        (self.parent / "outside.svh").write_text("", encoding="utf-8")
+        before = self.snapshot()
+        replies = self.stdio([
+            _request("tools/list", 2),
+            _call("list_mutants", 3, source_path="rtl/dut.sv", include_dirs=["include"], defines=["ACTIVE"]),
+            _call("list_mutants", 4, source_text=source, filename="rtl/dut.sv",
+                  include_dirs=["include"], defines=["ACTIVE"]),
+            _call("list_mutants", 5, source_path="rtl/escape.sv", include_dirs=["include"], defines=["ACTIVE"]),
+            _call("list_mutants", 6, source_path="rtl/dut.sv", include_dirs=["../"], defines=["ACTIVE"]),
+        ])
+        tools = {tool["name"]: tool["inputSchema"]["properties"] for tool in replies[2]["result"]["tools"]}
+        self.assertTrue({"include_dirs", "defines"} <= tools["chipjudge_list_mutants"].keys())
+        for reply in (replies[3], replies[4]):
+            variants = _result(reply)["mutants"]
+            self.assertEqual([(m["source"], m["line"], m["before"]) for m in variants], [("rtl/dut.sv", 4, "&")])
+        self.assertEqual(replies[5]["error"]["code"], -32602)
+        self.assertEqual(replies[6]["error"]["code"], -32602)
+        self.assertEqual(self.snapshot(), before)

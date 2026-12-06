@@ -72,7 +72,7 @@ _WORKSPACE_FIELDS = {
     "chipjudge_verify_rca": {**_WORKSPACE_RTL, **_WAVE_FIELDS},
     "chipjudge_judge_patch_guard": {**_WORKSPACE_RTL, **_WAVE_FIELDS, **_WORKSPACE_PATCH},
     "chipjudge_audit_public": {**_WORKSPACE_RTL, **_WAVE_FIELDS, **_WORKSPACE_PATCH},
-    "chipjudge_list_mutants": {"source_path": _TEXT},
+    "chipjudge_list_mutants": {"source_path": _TEXT, "include_dirs": _STRINGS, "defines": _STRINGS},
 }
 _WORKSPACE_KEYS = frozenset(key for fields in _WORKSPACE_FIELDS.values() for key in fields)
 _ALTERNATIVES = {
@@ -267,18 +267,27 @@ def _public_audit(name: str, args: dict[str, Any], workspace: Workspace | None) 
 
 
 def _list_mutants(args: dict[str, Any], workspace: Workspace | None) -> dict[str, Any]:
-    if workspace is not None and "source_path" in args:
-        path = workspace.path(args["source_path"])
-        source = path.read_text(encoding="utf-8-sig")
-        filename = path.relative_to(workspace.root).as_posix()
+    if workspace is not None and _WORKSPACE_KEYS & args.keys():
+        if "source_path" in args:
+            path = workspace.path(args["source_path"])
+            source = path.read_text(encoding="utf-8-sig")
+            filename = path.relative_to(workspace.root).as_posix()
+        else:
+            source = args["source_text"]
+            filename = args.get("filename", "rtl.sv")
+        includes = list(dict.fromkeys(workspace.path(name, directory=True) for name in args.get("include_dirs", ())))
+        defines = list(dict.fromkeys(args.get("defines", ())))
         with TemporaryDirectory(prefix="chipjudge-mcp-") as folder:
             root = Path(folder).resolve()
-            staged = WorkspaceRtl(workspace, root, [], [])
+            staged = WorkspaceRtl(workspace, root, includes, defines)
             staged.stage_sources({filename: source})
             if not has_pyslang():
                 raise _MissingAst
             with _staged_source_root(root):
-                mutants = generate_rtl_mutants(source, filename=filename, max_mutants=args.get("max_mutants", 12))
+                mutants = generate_rtl_mutants(
+                    source, filename=filename, max_mutants=args.get("max_mutants", 12),
+                    include_dirs=staged.include_dirs, defines=staged.defines,
+                )
             return _redact_paths({"mutants": mutants}, root, workspace.root)
 
     require_inline_directives(args["source_text"])

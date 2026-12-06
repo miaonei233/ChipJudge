@@ -192,8 +192,7 @@ def _parse_syntax_tree(
     source_root = _STAGED_SOURCE_ROOT.get()
     for inc in inc_paths:
         sm.addUserDirectories(inc)
-        if source_root is not None:
-            sm.addSystemDirectories(inc)
+        sm.addSystemDirectories(inc)
     if inc_paths:
         pp.additionalIncludePaths = inc_paths
     if defines:

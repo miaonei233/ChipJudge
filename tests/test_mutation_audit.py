@@ -41,6 +41,18 @@ endmodule
 """
 
 
+# A header assignment and a macro-expanded operator are both ineligible mutation sites.
+PREPROCESSED_RTL = """module dut(input logic a, b, output logic y, z, header_y);
+`include <body.svh>
+`ifdef ACTIVE
+  assign y = a & b;
+  assign z = a `MACRO_OP b;
+`endif
+endmodule
+"""
+HEADER = '`define MACRO_OP ^\nassign header_y = a | b;\n'
+
+
 @unittest.skipUnless(has_pyslang(), "pyslang is required for mutation generation")
 class MutationAuditTests(unittest.TestCase):
     def test_mutants_are_deterministic_and_preserve_exempt_sites(self):
@@ -56,6 +68,36 @@ class MutationAuditTests(unittest.TestCase):
             self.assertIn("z <=", mutant["mutated_source"])
         self.assertEqual(generate_rtl_mutants(RTL, max_mutants=2),
                          generate_rtl_mutants(RTL)[:2])
+
+    def test_generate_and_audit_mutants_with_preprocessor_options(self):
+        with TemporaryDirectory() as folder:
+            header = Path(folder) / "body.svh"
+            header.write_text(HEADER, encoding="utf-8")
+            options = {"include_dirs": [header.parent], "defines": ["ACTIVE"]}
+            mutants = generate_rtl_mutants(PREPROCESSED_RTL, filename="dut.sv", **options)
+            self.assertEqual([(m["line"], m["before"], m["after"]) for m in mutants], [(4, "&", "|")])
+            self.assertIn("assign z = a \x60MACRO_OP b;", mutants[0]["mutated_source"])
+            audit = audit_testbench({"dut.sv": PREPROCESSED_RTL}, lambda _: {"status": "PASS"}, **options)
+            self.assertEqual(audit["mutants"][0]["diff"], mutants[0]["diff"])
+            self.assertEqual(header.read_text(encoding="utf-8"), HEADER)
+
+    def test_audit_tb_filelist_dry_run_with_preprocessor_options(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            include = root / "include"
+            include.mkdir()
+            header = include / "body.svh"
+            header.write_text(HEADER, encoding="utf-8")
+            (root / "dut.sv").write_text(PREPROCESSED_RTL, encoding="utf-8")
+            filelist = root / "filelist.f"
+            filelist.write_text("+incdir+include +define+ACTIVE dut.sv\n", encoding="utf-8")
+            with redirect_stdout(StringIO()) as stdout:
+                code = cli_main(["audit-tb", "-f", str(filelist), "--dry-run-mutants"])
+            self.assertEqual(code, 0)
+            preview = json.loads(stdout.getvalue())
+            self.assertEqual(preview["status"], "PREVIEW")
+            self.assertEqual([(m["source"], m["line"], m["before"]) for m in preview["mutants"]], [("dut.sv", 4, "&")])
+            self.assertEqual(header.read_text(encoding="utf-8"), HEADER)
 
     def test_baseline_failure_blocks_mutants(self):
         calls = []

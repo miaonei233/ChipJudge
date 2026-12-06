@@ -56,7 +56,7 @@ def generate_rtl_mutants(
     source_text: str, *, filename: str = "rtl.sv", max_mutants: int = 12,
     include_dirs: Sequence[str | Path] = (), defines: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
-    """Select syntax-valid, single-site variants in source order."""
+    """Select local variants and reparse each with the original preprocessing options."""
     filename = _relative_name(filename)
     _check_limit(max_mutants)
     if not has_pyslang():
