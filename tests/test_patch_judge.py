@@ -223,6 +223,119 @@ class PatchGuardTests(unittest.TestCase):
         macro_base = "module m(input logic a); `ASSERT(Ok, a)\nendmodule\n"
         self.assertTrue(scan_rtl_diff_safety(macro_base, "module m(input logic a);\nendmodule\n"))
 
+    def test_attribute_strings_allowed_but_simulation_tokens_and_extra_statements_blocked(self) -> None:
+        before = "module dut(input logic a, output logic y);\n  assign y = a;\nendmodule\n"
+        legal = '(* shreg_extract = "no", dont_touch = "true", mark_debug = "true" *) logic held;\n'
+        self.assertEqual(scan_rtl_diff_safety(before, before.replace("endmodule", legal + "endmodule")), [])
+        for code in (
+            '(* mark_debug = "initial" *) logic held;',
+            '(* mark_debug = $display(1) *) logic held;',
+            '(* mark_debug = "true"; *) logic held;',
+            '(* mark_debug nonsense *) logic held;',
+            '(* mark_debug = "true" *) logic held; assign y = "wrong";',
+            '(* mark_debug = ' + chr(96) + 'EXTERNAL *) logic held;',
+        ):
+            with self.subTest(code=code):
+                after = before.replace("endmodule", code + "\nendmodule")
+                self.assertTrue(scan_rtl_diff_safety(before, after))
+
+    def test_parameter_string_initializers_allowed_but_ordinary_rtl_strings_blocked(self) -> None:
+        before = "module dut(input logic a, output logic y);\n  assign y = a;\nendmodule\n"
+        legal = before.replace("module dut(", 'module dut #(parameter ARBITER = "rr")(')
+        legal = legal.replace("  assign", '  localparam string MODE = "fast";\n  assign')
+        self.assertEqual(scan_rtl_diff_safety(before, legal), [])
+        self.assertEqual(scan_rtl_diff_safety(before, legal.replace("\n", "\r\n")), [])
+        for code in ('assign y = "fast";', 'wire x = "rr";', 'localparam S = "fast"; initial $display(S);'):
+            with self.subTest(code=code):
+                self.assertTrue(scan_rtl_diff_safety(before, before.replace("  assign y = a;", code)))
+
+    def test_sva_cycle_delays_allowed_but_procedural_delays_blocked(self) -> None:
+        before = "module dut(input logic clk, a, output logic y);\n  assign y = a;\nendmodule\n"
+        tick = chr(96)
+        sva = ("sequence wait_two; a ##1 y; endsequence\n"
+               "property p; @(posedge clk) a ##[1:3] $past(y); endproperty\n"
+               "assert property (p);\n")
+        inactive = (f"{tick}ifdef FORMAL\n"
+                    "  assert property (@(posedge clk) a ##1 y);\n"
+                    f"{tick}endif\n")
+        for code in (sva, inactive):
+            after = before.replace("endmodule", code + "endmodule")
+            self.assertEqual(scan_rtl_diff_safety(before, after), [])
+        for code in ("assign #1 y = a;", "always_comb #(5) y = a;", "always @(clk) ##2 y = a;",
+                     "always_comb #(1 + 1) y = a;"):
+            with self.subTest(code=code):
+                self.assertTrue(scan_rtl_diff_safety(before, before.replace("assign y = a;", code)))
+        with_sva = before.replace("endmodule", sva + "endmodule")
+        self.assertTrue(scan_rtl_diff_safety(with_sva, with_sva.replace("a ##1 y", "a ##1 1'b1")))
+        self.assertEqual(scan_rtl_diff_safety(before, before.replace(
+            "endmodule", "other #(.WIDTH(4)) child(.a(a));\nendmodule"
+        )), [])
+
+    def test_multiline_assertion_macro_sampling_allowed_but_changes_in_inactive_assertions_blocked(self) -> None:
+        tick = chr(96)
+        before = "module dut(input logic clk,a,b);\nendmodule\n"
+        added = before.replace("endmodule", f"{tick}ifdef FORMAL\n"
+                               f"  {tick}UNIT_ASSERT(Prop_A,\n"
+                               "      a |-> ##1 ($past(b) && $rose(a) && !$isunknown(b)), clk)\n"
+                               "  assert property (@(posedge clk)\n"
+                               "      a |-> b);\n"
+                               f"{tick}endif\nendmodule")
+        self.assertEqual(scan_rtl_diff_safety(before, added), [])
+        for bad in (
+            added.replace("$past(b)", "$display(b)"),
+            added.replace("##1", "#(1)"),
+        ):
+            self.assertTrue(scan_rtl_diff_safety(before, bad))
+        for bad in (
+            added.replace("a |-> b", "a |-> 1'b1"),
+            added.replace("$rose(a)", "1'b1"),
+            added.replace("  assert property (@(posedge clk)\n      a |-> b);\n", ""),
+        ):
+            problems = scan_rtl_diff_safety(added, bad)
+            self.assertTrue(any("removed/weakened assertion" in item for item in problems), problems)
+
+    def test_conditional_rtl_allowed_but_simulation_tasks_and_guarded_assertion_changes_blocked(self) -> None:
+        tick = chr(96)
+        before = "module dut(input logic a, output logic y);\n  assign y = a;\nendmodule\n"
+        legal = before.replace("  assign y = a;", f"{tick}ifdef MODE_X\n"
+                               f"  assign y = !a;\n{tick}else\n  assign y = a;\n{tick}endif")
+        self.assertEqual(scan_rtl_diff_safety(before, legal), [])
+        for code in ("initial y = a;", "always_comb force y = a;", "always_comb release y;",
+                     "always_comb $finish;", "always_comb $stop;", "integer x = $fopen(a);",
+                     "always_comb $readmemh(a, y);", f"{tick}define EXTRA 1", f"{tick}timescale 1ns/1ps",
+                     f'{tick}include "external.svh"'):
+            with self.subTest(code=code):
+                self.assertTrue(scan_rtl_diff_safety(before, legal.replace("  assign y = !a;", code)))
+        original = before.replace("endmodule", "  assert (a);\nendmodule")
+        wrapped = original.replace("  assert (a);", f"{tick}ifndef ASSERTS_OFF\n  assert (a);\n{tick}endif")
+        self.assertTrue(scan_rtl_diff_safety(original, wrapped))
+        malformed = legal.replace(f"{tick}else", f"{tick}else  initial y = a;")
+        self.assertTrue(scan_rtl_diff_safety(before, malformed))
+
+    def test_only_clean_ast_expanded_register_macros_are_allowed(self) -> None:
+        tick = chr(96)
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "flops.svh").write_text(
+                f"{tick}define FFARNC(Q,D,CLK) always_ff @(posedge CLK) Q <= D;\n"
+                f"{tick}define FFLARN(Q,D,CLK) always_ff @(posedge CLK) begin Q <= D; $display(D); end\n",
+                encoding="utf-8",
+            )
+            before = (f'{tick}include "flops.svh"\n'
+                      "module dut(input logic clk, a, output logic q);\n"
+                      "  assign q = a;\nendmodule\n")
+            legal = before.replace("assign q = a;", f"{tick}FFARNC(q,\n      a, clk)")
+            self.assertEqual(scan_rtl_diff_safety(before, legal, include_dirs=[root]), [])
+            unsafe = (
+                legal.replace("FFARNC", "FFLARN"),
+                legal.replace("FFARNC", "UNKNOWN"),
+                legal.replace("a, clk)", "a, clk) assign q = \"blocked\";"),
+                legal.replace("a, clk)", "a, clk) initial $stop;"),
+            )
+            for code in unsafe:
+                with self.subTest(code=code):
+                    self.assertTrue(scan_rtl_diff_safety(before, code, include_dirs=[root]))
+
     def test_lint_non_regression_rules(self) -> None:
         log = "Warning: Wire dut.q is used but has no driver.\nERROR: Found 1 problems in 'check -assert'.\n"
         baseline = {"exit_code": 1, **lint_diagnostics(log)}

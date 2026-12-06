@@ -68,6 +68,8 @@ python -m chipjudge audit-tb --rtl dut.sv --max-mutants 12 --dry-run-mutants --o
 
 Use `--rtl-dir` to discover RTL files or `--task` to use the files in a task configuration. For a simulator-backed audit, supply a trusted testbench with `--testbench tb.sv` or the task's `spec.testbench`. Use `--simulator icarus` or `--simulator verilator` and set `--top` when needed. A runtime exit failure kills a mutant. Compile errors are excluded from the kill-rate denominator and timeouts count toward the denominator without counting as kills. The baseline must pass. Set `--min-kill-rate` to choose the threshold and use `--report-md` and `--report-html` for offline reports.
 
+For RTL that uses headers or compiler defines, run `chipjudge audit-tb -f filelist.f --dry-run-mutants`. The Python mutation APIs accept `include_dirs` and `defines` as keyword arguments. Workspace mutation previews accept matching arrays, with include directories relative to the workspace. Mutation sites remain in the target source, outside headers and macro expansions.
+
 [Demo 06](examples/demo_06_tb_mutation_audit.py) compares a truth-table runner with a runner that always passes. It generates four reports with no simulator.
 
 ```shell
@@ -170,6 +172,12 @@ Replace `waveform_paths` with `"fsdb_index": "traces/fault.json"` and, if availa
 ```
 
 Only the server operator configures the executable, fixed arguments and timeout. Use a trusted, read-only reader. The test suite exercises the template with an offline `fsdbreport` stub.
+
+### Patch analysis for production RTL
+
+Patch-to-RCA alignment accounts for changes to enclosing `if` and `case` guards, branch changes and module-scope constants used by assignments or signal widths. Comment and whitespace edits do not count as changed signals.
+
+The whole-file patch guard accepts AST-validated synthesis attributes, string parameter initializers, SVA sequence cycles and clean, expanded register macros. It also recognizes balanced conditional directives and protects assertions in inactive branches. Procedural delays, simulation tasks and ordinary RTL string assignments remain blocked.
 
 ## v2 CLI
 

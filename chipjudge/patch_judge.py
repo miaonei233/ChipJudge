@@ -38,6 +38,7 @@ import csv
 import ctypes
 import difflib
 import hashlib
+from collections import Counter
 from itertools import zip_longest
 import json
 from math import isclose
@@ -83,13 +84,10 @@ TIE_POLICIES: tuple[str, str] = ("abstain", "minimal_diff")
 _DOLLAR_TOKEN_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z_0-9$]*)?")
 _SYMLINK_MODE_RE = re.compile(r"(?m)^(?:new file mode|old mode|new mode)\s+120000\s*$")
 _SIM_ONLY_KEYWORD_RE = re.compile(r"\b(?:force|release|deassign|initial)\b")
-_SIM_DELAY_RE = re.compile(r"#\s*\d+(?:\.\d+)?\b")
-_ASSERT_PRESENT_RE = re.compile(
-    r"\bassert\b|`(?:[A-Z][A-Z0-9_]*_)?ASSERT(?:_I|_INIT(?:_NET)?|_FINAL|_KNOWN(?:_IF)?|"
-    r"_IF|_PULSE|_MUTEX|_ONEHOT|_ZERO_ONE_HOT|_STATIC_LINT_ERROR|_STATIC_IN_PACKAGE|"
-    r"_AT_RESET(?:_AND_FINAL)?)?\s*\(|`[A-Z][A-Z0-9_]*_ASSERT_NEVER\s*\("
-)
-_ASSERT_MACRO_START_RE = re.compile(r"^\s*`(?:[A-Z][A-Z0-9_]*_)?ASSERT(?:_[A-Z0-9_]+)?\s*\(")
+_ATTRIBUTE_DELIMITER = re.compile(r"\(\*(?![ \t]*\))|(?<!\()\*\)")
+_ASSERT_MACRO_NAME = r"\x60(?:[A-Z][A-Z0-9_]*_)?ASSERT(?:_[A-Z0-9_]+)?"
+_ASSERT_PRESENT_RE = re.compile(r"\bassert\b|" + _ASSERT_MACRO_NAME + r"\s*\(")
+_ASSERT_MACRO_START_RE = re.compile(r"^\s*" + _ASSERT_MACRO_NAME + r"\s*\(")
 
 
 def hashes(root: str | Path) -> dict[str, str]:
@@ -166,12 +164,9 @@ def strip_verilog_comments(source: str) -> tuple[str, bool]:
 
 
 def _has_unsafe_tokens_stripped(code: str, *, allow_self_contained: bool = False) -> bool:
-    if allow_self_contained:
-        code = re.sub(r'"(?:\\.|[^"\\])*"', '""', code)
-        code = code.replace('""', "")
     if (not allow_self_contained and chr(96) in code) or '"' in code:
         return True
-    if _SIM_ONLY_KEYWORD_RE.search(code) or _SIM_DELAY_RE.search(code):
+    if "#" in code or _ATTRIBUTE_DELIMITER.search(code) or _SIM_ONLY_KEYWORD_RE.search(code):
         return True
     for match in _DOLLAR_TOKEN_RE.finditer(code):
         if match.start() > 0 and (code[match.start() - 1].isalnum() or code[match.start() - 1] == "_"):
@@ -244,21 +239,7 @@ def _safe_assertion_macro_lines(lines: list[str], start: int, end: int) -> set[i
             idx += 1
             continue
         body = "".join(body_parts)
-        if "`" in body or '"' in body or ";" in body:
-            idx += 1
-            continue
-        if _SIM_ONLY_KEYWORD_RE.search(body) or _SIM_DELAY_RE.search(body):
-            idx += 1
-            continue
-        unsafe_dollar = False
-        for dmatch in _DOLLAR_TOKEN_RE.finditer(body):
-            if dmatch.start() > 0 and (body[dmatch.start() - 1].isalnum() or body[dmatch.start() - 1] == "_"):
-                unsafe_dollar = True
-                break
-            if dmatch.group(0) not in SAFE_SVA_FUNCTIONS:
-                unsafe_dollar = True
-                break
-        if unsafe_dollar:
+        if not _clean_macro_arguments(body, assertion=True):
             idx += 1
             continue
         safe.update(range(idx, end_line + 1))
@@ -267,8 +248,141 @@ def _safe_assertion_macro_lines(lines: list[str], start: int, end: int) -> set[i
 
 
 _FORBIDDEN_DIRECTIVE_RE = re.compile(
-    r"^\s*`(?:define|undef|include|timescale|default_nettype|celldefine|endcelldefine|pragma|line)\b"
+    r"\x60[ \t]*(?:define|undef|include|timescale|default_nettype|celldefine|endcelldefine|pragma|line)\b"
 )
+_CONDITIONAL_TOKEN = re.compile(r"\x60[ \t]*(?:ifdef|ifndef|elsif|else|endif)\b")
+_CONDITIONAL_LINE = re.compile(
+    r"[ \t]*\x60(?:(ifdef|ifndef|elsif)[ \t]+([A-Za-z_][A-Za-z0-9_$]*)|(else|endif))[ \t]*"
+)
+_STRING_LITERAL = re.compile(r'"(?:\\[^\r\n]|[^"\\\r\n])*"')
+_CHECKED_INCLUDE_LINE = re.compile(r'[ \t]*\x60[ \t]*include[ \t]*(?:"[^"\r\n\\]+"|<[^<>\r\n\\]+>)[ \t]*')
+_SAFE_SVA_CYCLE = re.compile(r"(?<!#)##(?!#)[ \t]*(?:\d+\b|\[\s*\d+\s*:\s*(?:\d+|\$)\s*\])")
+_MACRO_CALL = re.compile(r"\x60[A-Za-z_][A-Za-z0-9_$]*[ \t]*\(")
+_ASSERTION_HEAD = re.compile(
+    r"\bassert(?:\s+(?P<kind>property|final))?\s*\(|" + _ASSERT_MACRO_NAME + r"\s*\("
+)
+_SVA_DECLARATION = re.compile(
+    r"(?m)^[ \t]*(?P<keyword>sequence|property)\s+[A-Za-z_][A-Za-z0-9_$]*\b"
+    r"[\s\S]*?\bend(?P=keyword)\b"
+)
+_ASSERTION_TOKEN = re.compile(_STRING_LITERAL.pattern + r"|[A-Za-z0-9_$]+|[^\s]")
+
+
+def _clean_macro_arguments(body: str, *, assertion: bool) -> bool:
+    allowed = SAFE_SVA_FUNCTIONS if assertion else SAFE_SYSTEM_FUNCTIONS
+    if assertion:
+        body = _SAFE_SVA_CYCLE.sub(" ", body)
+    return (not any(char in body for char in '\x60";\\#')
+            and not _SIM_ONLY_KEYWORD_RE.search(body)
+            and all(match[0] in allowed
+                    and (match.start() == 0 or not (body[match.start() - 1].isalnum()
+                                                     or body[match.start() - 1] == "_"))
+                    for match in _DOLLAR_TOKEN_RE.finditer(body)))
+
+
+def _mask_ast_approvals(source: str, spans: set[tuple[int, int, str]]) -> str:
+    raw = source.encode("utf-8")
+    edits = bytearray(raw)
+    for start, end, category in sorted(spans):
+        text = raw[start:end].decode("utf-8")
+        if category in {"assertion_macro", "register_macro"}:
+            code, unclosed = strip_verilog_comments(text)
+            head = _MACRO_CALL.match(code)
+            if (unclosed or not head or not code.endswith(")")
+                    or not _clean_macro_arguments(code[head.end():-1], assertion=category == "assertion_macro")):
+                continue
+        elif category == "attribute":
+            code, unclosed = strip_verilog_comments(text)
+            if (unclosed or not code.startswith("(*") or not code.endswith("*)")
+                    or any(char in code for char in "\x60$#;") or _SIM_ONLY_KEYWORD_RE.search(code)):
+                continue
+        elif category == "string" and not _STRING_LITERAL.fullmatch(text):
+            continue
+        edits[start:end] = bytes(byte if byte in (10, 13) else 32 for byte in raw[start:end])
+    return edits.decode("utf-8")
+
+
+def _conditional_paths(lines: list[str]) -> tuple[list[tuple[tuple[str, ...], ...]], bool]:
+    """Track conditional arms, including the tests that preceding arms failed."""
+    stack: list[tuple[str, ...]] = []
+    paths = []
+    valid = True
+    for line in lines:
+        paths.append(tuple(stack))
+        match = _CONDITIONAL_LINE.fullmatch(line)
+        if not match:
+            continue
+        condition, name, other = match.groups()
+        if condition in {"ifdef", "ifndef"}:
+            stack.append((f"{condition} {name}",))
+        elif not stack or (other != "endif" and stack[-1][-1] == "else"):
+            valid = False
+        elif other == "endif":
+            stack.pop()
+        else:
+            stack[-1] += (f"elsif {name}" if condition else "else",)
+    return paths, valid and not stack
+
+
+def _quoted_blanks(text: str) -> str:
+    return _STRING_LITERAL.sub(lambda m: " " * len(m[0]), text)
+
+
+def _parenthesis_end(text: str, opening: int) -> int | None:
+    depth = 0
+    for pos in range(opening, len(text)):
+        if text[pos] == "(":
+            depth += 1
+        elif text[pos] == ")":
+            depth -= 1
+            if depth == 0:
+                return pos + 1
+    return None
+
+
+def _text_assertion_profile(
+    lines: list[str], paths: list[tuple[tuple[str, ...], ...]],
+) -> tuple[Counter, list[tuple[int, int]]]:
+    """Protect assertion predicates and macro calls even in inactive branches."""
+    source = "\n".join(lines)
+    visible = _quoted_blanks(source)
+    declarations = [(match.start(), match.end()) for match in _SVA_DECLARATION.finditer(visible)]
+    cycle_context = list(declarations)
+    protected = list(declarations)
+    for match in _ASSERTION_HEAD.finditer(visible):
+        end = _parenthesis_end(visible, match.end() - 1)
+        if end is None:
+            continue
+        if match.group("kind") == "property":
+            cycle_context.append((match.end(), end - 1))
+        if visible[match.start()] != chr(96):
+            action = re.match(r"\s*else\b[^;\x60]*;", visible[end:])
+            if action:
+                end += action.end()
+        protected.append((match.start(), end))
+    signature = Counter()
+    for start, end in protected:
+        guard = paths[source.count("\n", 0, start)]
+        signature[(guard, tuple(_ASSERTION_TOKEN.findall(source[start:end])))] += 1
+    return signature, cycle_context
+
+
+def _mask_sva_tokens(lines: list[str], contexts: list[tuple[int, int]]) -> list[str]:
+    """Approve only SVA operators inside a delimited property or sequence."""
+    source = "\n".join(lines)
+    text = list(source)
+    for start, end in contexts:
+        visible = _quoted_blanks(source[start:end])
+        for match in _SAFE_SVA_CYCLE.finditer(visible):
+            lo, hi = start + match.start(), start + match.end()
+            text[lo:hi] = ["\n" if ch == "\n" else " " for ch in text[lo:hi]]
+        for match in _DOLLAR_TOKEN_RE.finditer(visible):
+            if match[0] in SAFE_SVA_FUNCTIONS and (
+                match.start() == 0 or not re.match(r"[A-Za-z0-9_$]", visible[match.start() - 1])
+            ):
+                lo, hi = start + match.start(), start + match.end()
+                text[lo:hi] = [" "] * (hi - lo)
+    return "".join(text).split("\n")
 
 
 def scan_rtl_diff_safety(
@@ -291,16 +405,40 @@ def scan_rtl_diff_safety(
        ``#delay``/forbidden ``$tasks``, ignores harmless whitespace/line-wrapping
        reflows, and authorizes clean newly added expanded assertion macros).
     """
+    before_source = before_source.replace("\r\n", "\n").replace("\r", "\n")
+    after_source = after_source.replace("\r\n", "\n").replace("\r", "\n")
     before_code, _ = strip_verilog_comments(before_source)
     after_code, after_unclosed = strip_verilog_comments(after_source)
     if after_unclosed:
         return ["<unclosed block comment /*>"]
 
-    violations: list[str] = []
-    ast_safe_lines: set[int] = set()
+    before_lines = before_code.split("\n")
+    after_lines = after_code.split("\n")
+    before_paths, _ = _conditional_paths(before_lines)
+    after_paths, conditionals_valid = _conditional_paths(after_lines)
+    # A guard change can activate unsafe code even when its literal line stays unchanged.
+    matcher = difflib.SequenceMatcher(None, list(zip(before_lines, before_paths)), list(zip(after_lines, after_paths)))
+    operations = matcher.get_opcodes()
+    if not _allow_self_contained:
+        directives = [
+            f"L{lineno + 1}: forbidden preprocessor directive"
+            for tag, _, _, start, end in operations if tag in ("replace", "insert")
+            for lineno in range(start, end)
+            if _FORBIDDEN_DIRECTIVE_RE.search(_quoted_blanks(after_lines[lineno]))
+        ]
+        if directives:
+            return directives
+
+    before_assertions, _ = _text_assertion_profile(before_lines, before_paths)
+    after_assertions, sva_contexts = _text_assertion_profile(after_lines, after_paths)
+    violations = [
+        f"text: removed/weakened assertion or changed its preprocessor guard ({count}x): {' '.join(tokens)[:120]}"
+        for (_, tokens), count in (before_assertions - after_assertions).items()
+    ]
     ast_before_assert_lines: set[int] = set()
+    checked_lines = after_lines
     if has_pyslang():
-        ast_violations, ast_safe_lines, ast_before_assert_lines = _analyze_rtl_ast_safety_detail(
+        ast_violations, _, ast_before_assert_lines, approvals = _analyze_rtl_ast_safety_detail(
             before_source,
             after_source,
             filename=filename,
@@ -308,14 +446,16 @@ def scan_rtl_diff_safety(
             defines=defines,
         )
         violations.extend(ast_violations)
-
-    before_lines = before_code.splitlines()
-    after_lines = after_code.splitlines()
-    matcher = difflib.SequenceMatcher(None, before_lines, after_lines)
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        checked_code, _ = strip_verilog_comments(_mask_ast_approvals(after_source, approvals))
+        checked_lines = checked_code.split("\n")
+    # Context offsets were measured on the comment-stripped original. Mask any
+    # remaining SVA markers there, then use it only to relax AST-unseen SVA lines.
+    sva_lines = _mask_sva_tokens(after_lines, sva_contexts)
+    for tag, i1, i2, j1, j2 in operations:
         if tag == "replace" and i2 - i1 == 1 and j2 - j1 == 2:
             assertion = _ASSERTION_REFLOW_RE.fullmatch(before_lines[i1].strip())
-            if assertion and assertion.groups() == (after_lines[j1].strip(), after_lines[j1 + 1].strip()):
+            if (assertion and before_paths[i1] == after_paths[j1] == after_paths[j1 + 1]
+                    and assertion.groups() == (after_lines[j1].strip(), after_lines[j1 + 1].strip())):
                 continue
         if tag in ("delete", "replace"):
             after_block = "\n".join(line.strip() for line in after_lines[j1:j2])
@@ -337,11 +477,19 @@ def scan_rtl_diff_safety(
             safe_assert_lines = _safe_assertion_macro_lines(after_lines, j1, j2)
             for lineno in range(j1, j2):
                 line = after_lines[lineno]
+                if _CONDITIONAL_TOKEN.search(_quoted_blanks(line)):
+                    if conditionals_valid and _CONDITIONAL_LINE.fullmatch(line):
+                        continue
+                    violations.append(f"L{lineno + 1}: invalid conditional preprocessor directive")
+                    continue
                 if lineno in safe_assert_lines:
                     continue
-                if lineno in ast_safe_lines and not _FORBIDDEN_DIRECTIVE_RE.match(line):
-                    continue
-                if _has_unsafe_tokens_stripped(line, allow_self_contained=_allow_self_contained):
+                if _allow_self_contained and _CHECKED_INCLUDE_LINE.fullmatch(line):
+                    continue  # MCP's source policy already validated this literal include.
+                if (_has_unsafe_tokens_stripped(checked_lines[lineno], allow_self_contained=_allow_self_contained)
+                        and (sva_lines[lineno] == line or _has_unsafe_tokens_stripped(
+                            sva_lines[lineno], allow_self_contained=_allow_self_contained
+                        ))):
                     violations.append(f"L{lineno + 1}: {line.strip()}")
     return violations
 

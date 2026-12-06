@@ -1430,6 +1430,31 @@ def _collect_ast_safety_profile(
     sim_constructs: Counter[str] = Counter()
     safe_assertion_lines: set[int] = set()
     parsed_assertion_lines: set[int] = set()
+    approved_spans: set[tuple[int, int, str]] = set()
+    unsafe_expansions: set[tuple[int, int]] = set()
+    syntax_clean = not any(diag.isError() for diag in tree.diagnostics)
+
+    def physical_span(node: Any, *, macro: bool = False) -> tuple[int, int] | None:
+        span = getattr(node, "sourceRange", None) or getattr(node, "range", None)
+        if span is None or not span.start or macro != sm.isMacroLoc(span.start):
+            return None
+        while sm.isMacroLoc(span.start):
+            span = sm.getExpansionRange(span.start)
+        if (not sm.isFileLoc(span.start) or not sm.isFileLoc(span.end)
+                or sm.isIncludedFileLoc(span.start) or sm.isIncludedFileLoc(span.end)
+                or span.start.buffer != span.end.buffer or span.end.offset <= span.start.offset):
+            return None
+        return span.start.offset, span.end.offset
+
+    def approve(node: Any, category: str, *, macro: bool = False) -> None:
+        span = physical_span(node, macro=macro)
+        if span is not None:
+            approved_spans.add((*span, category))
+
+    def mark_unsafe_expansion(node: Any) -> None:
+        span = physical_span(node, macro=True)
+        if span is not None:
+            unsafe_expansions.add(span)
     unclosed_comment = False
 
     for diag in getattr(tree, "diagnostics", ()):
@@ -1441,6 +1466,9 @@ def _collect_ast_safety_profile(
         SyntaxKind.AssertPropertyStatement,
         SyntaxKind.ImmediateAssertStatement,
     }
+    sva_declarations = {SyntaxKind.PropertyDeclaration, SyntaxKind.SequenceDeclaration}
+    register_macros = {SyntaxKind.AlwaysFFBlock, SyntaxKind.AlwaysCombBlock,
+                       SyntaxKind.AlwaysLatchBlock, SyntaxKind.ContinuousAssign}
     assertion_time_tasks = frozenset({"$time", "$stime", "$realtime"})
     sim_only_kinds = {
         SyntaxKind.InitialBlock: "initial",
@@ -1449,6 +1477,7 @@ def _collect_ast_safety_profile(
         SyntaxKind.ProceduralDeassignStatement: "deassign",
         SyntaxKind.ProceduralAssignStatement: "procedural_assign",
         SyntaxKind.DelayControl: "#delay",
+        SyntaxKind.CycleDelay: "procedural ##delay",
     }
 
     def _is_macro_assertion_only_initial(init_node: Any) -> bool:
@@ -1510,7 +1539,24 @@ def _collect_ast_safety_profile(
                     bad_inside = True
             if not bad_inside and sline >= 1 and eline >= sline:
                 safe_assertion_lines.update(range(sline - 1, eline))
+                approve(node, "assertion_macro", macro=True)
             return bad_inside
+
+        if kind in sva_declarations:
+            assertions[_syntax_signature(node)] += 1
+            in_assertion = True
+
+        if kind == SyntaxKind.AttributeInstance and syntax_clean:
+            approve(node, "attribute")
+        elif kind == SyntaxKind.ParameterDeclaration:
+            for item in _children(node.declarators):
+                value = getattr(getattr(item, "initializer", None), "expr", None)
+                if getattr(value, "kind", None) == SyntaxKind.StringLiteralExpression:
+                    approve(value, "string")
+        elif kind in (SyntaxKind.ParameterValueAssignment, SyntaxKind.ParameterPortList):
+            approve(node.hash, "hash")
+        elif kind == SyntaxKind.DelayedSequenceElement and in_assertion and not in_assert_action:
+            approve(node.doubleHash, "cycle")
 
         if kind == SyntaxKind.ActionBlock:
             bad = False
@@ -1528,6 +1574,7 @@ def _collect_ast_safety_profile(
 
         if kind in sim_only_kinds:
             sim_constructs[f"{sim_only_kinds[kind]}:{_normalize_ws(str(node))[:80]}"] += 1
+            mark_unsafe_expansion(node)
             return True
 
         if kind == SyntaxKind.SystemName:
@@ -1540,13 +1587,28 @@ def _collect_ast_safety_profile(
                 allowed = SAFE_SYSTEM_FUNCTIONS
             if sys_name not in allowed:
                 sim_constructs[f"system_task:{sys_name}"] += 1
+                mark_unsafe_expansion(node)
                 return True
+            if sys_name not in SAFE_SYSTEM_FUNCTIONS:
+                approve(node, "system_function")
             return False
+
+        if kind == SyntaxKind.StringLiteralExpression and in_assert_action:
+            parent = node.parent
+            while parent is not None and parent.kind != SyntaxKind.InvocationExpression:
+                parent = parent.parent
+            callee = getattr(parent, "left", None)
+            if getattr(callee, "kind", None) == SyntaxKind.SystemName and _token_text(callee) in ASSERTION_SEVERITY_TASKS:
+                approve(node, "string")
 
         bad = False
         for child in _children(node):
             if walk(child, in_assertion, in_assert_action):
                 bad = True
+        if syntax_clean and not bad and (
+            kind in register_macros or kind == SyntaxKind.AlwaysBlock and _event_control_is_sequential(node)
+        ):
+            approve(node, "register_macro", macro=True)
         return bad
 
     walk(tree.root, False, False)
@@ -1557,6 +1619,8 @@ def _collect_ast_safety_profile(
         "sim_constructs": sim_constructs,
         "safe_assertion_lines": safe_assertion_lines,
         "parsed_assertion_lines": parsed_assertion_lines,
+        "approved_spans": {entry for entry in approved_spans
+                           if not entry[2].endswith("_macro") or entry[:2] not in unsafe_expansions},
     }
 
 
@@ -1567,8 +1631,8 @@ def _analyze_rtl_ast_safety_detail(
     filename: str = "rtl.sv",
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
-) -> tuple[list[str], set[int], set[int]]:
-    """Run semantic AST anti-cheat check and return ``(violations, after_safe_lines, before_assert_lines)``."""
+) -> tuple[list[str], set[int], set[int], set[tuple[int, int, str]]]:
+    """Compare AST safety profiles and return exact token spans approved for text checks."""
     if not _HAS_PYSLANG:
         raise RuntimeError("pyslang is not installed in the current Python environment")
 
@@ -1591,7 +1655,7 @@ def _analyze_rtl_ast_safety_detail(
     for item, count in sorted(added_sim.items()):
         violations.append(f"ast: forbidden simulation construct ({count}x): {item}")
 
-    return violations, after["safe_assertion_lines"], before["parsed_assertion_lines"]
+    return violations, after["safe_assertion_lines"], before["parsed_assertion_lines"], after["approved_spans"]
 
 
 def analyze_rtl_ast_safety(
@@ -1603,7 +1667,7 @@ def analyze_rtl_ast_safety(
     defines: Sequence[str] = (),
 ) -> tuple[list[str], set[int]]:
     """Run semantic AST anti-cheat check and return ``(violations, safe_assertion_lines)``."""
-    violations, safe_lines, _before_assert_lines = _analyze_rtl_ast_safety_detail(
+    violations, safe_lines, _before_assert_lines, _approved_spans = _analyze_rtl_ast_safety_detail(
         before_source,
         after_source,
         filename=filename,

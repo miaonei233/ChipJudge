@@ -68,6 +68,8 @@ python -m chipjudge audit-tb --rtl dut.sv --max-mutants 12 --dry-run-mutants --o
 
 `--rtl-dir` 可查找 RTL 文件，`--task` 可读取任务配置。实际仿真时，通过 `--testbench tb.sv` 或任务的 `spec.testbench` 提供可信测试台，再选择 `--simulator icarus` 或 `--simulator verilator`，按需设置 `--top`。仿真运行失败视为击杀。编译错误从分母剔除，超时计入分母且不计为击杀。原始 RTL 基线必须通过。用 `--min-kill-rate` 设置阈值，用 `--report-md` 和 `--report-html` 导出离线报告。
 
+RTL 使用头文件或编译宏时，可运行 `chipjudge audit-tb -f filelist.f --dry-run-mutants`。Python 变异接口接收 `include_dirs` 和 `defines` 关键字参数。MCP 工作区的变异预览接收同名数组，包含目录以工作区为基准。变异位置限定在目标源文件内，避开头文件和宏展开。
+
 [演示 06](examples/demo_06_tb_mutation_audit.py) 对比纯 Python 真值表测试与恒通过测试，生成四份报告，无需仿真器。
 
 ```shell
@@ -170,6 +172,12 @@ python -B -X utf8 examples/demo_06_tb_mutation_audit.py --output-dir demo-report
 ```
 
 读取器程序、固定参数和超时由服务启动者配置。请绑定受信任的只读读取器。单测使用离线 `fsdbreport` 桩验证该模板。
+
+### 工业 RTL 补丁分析
+
+补丁与 RCA 对齐会检查赋值所在的 `if` / `case` 条件、分支变化，以及赋值或信号位宽依赖的模块级常量。纯注释或空白变更不会计入修改信号。
+
+整文件补丁守卫支持经 AST 校验的综合属性、字符串参数初值、SVA 序列周期和安全展开的寄存器宏，也支持成对的条件编译指令，并继续保护未激活分支中的断言。普通 RTL 赋值中的字符串、过程仿真延时和仿真系统任务仍会被拒绝。
 
 ## v2 命令行用法
 

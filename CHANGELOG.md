@@ -2,6 +2,10 @@
 
 ## Unreleased (0.3.0-dev)
 
+- Include changed RTL branch guards and module constants in patch-to-RCA signal alignment.
+- Support workspace include directories and defines in MCP mutation previews while keeping mutations out of included files and expansions.
+- Accept validated synthesis attributes, string parameters, SVA cycles, conditional directives and expanded register macros. Protect assertions across inactive preprocessor branches.
+
 - Read nested RTL compiler file lists from CLI `-f` and task configurations, including their include directories and defines.
 - Add an opt-in read-only MCP workspace for relative RTL, patches, VCD/FST and FSDB indexes. Configure trusted Verdi readers at server startup.
 
