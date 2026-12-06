@@ -39,6 +39,7 @@ from .chain_temporal import (
     values_match,
     verify_causal_chain_temporal,
 )
+from .doctor import diagnose_environment
 from .fsdb_adapter import FsdbSliceWaveformBackend
 from .mutation_audit import audit_testbench, generate_rtl_mutants, make_simulation_runner
 from .patch_judge import (
@@ -96,6 +97,7 @@ __all__ = [
     "cli_main",
     "compare_traces",
     "count_changed_code_lines",
+    "diagnose_environment",
     "evaluate_bundle",
     "evidence_fingerprint",
     "extract_patch_modified_signals",

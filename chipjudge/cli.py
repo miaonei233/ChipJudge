@@ -48,6 +48,7 @@ from .chain_structure import (
     verify_patch_signal_alignment,
 )
 from .chain_temporal import open_waveform, verify_causal_chain_temporal
+from .doctor import diagnose_environment, format_doctor
 from .fsdb_adapter import FsdbSliceWaveformBackend
 from .mutation_audit import _select_mutants, _source_texts, audit_testbench, make_simulation_runner
 from .patch_judge import apply_patch, hashes
@@ -902,6 +903,17 @@ def _cmd_audit_tb(args: argparse.Namespace) -> int:
     return code
 
 
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    report = diagnose_environment(tool_root=args.tool_root, fsdb_reader=args.fsdb_reader)
+    print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else format_doctor(report))
+    if not report["environment"]["python_supported"]:
+        return EXIT_TOOL_ERROR
+    if args.strict and (not report["dependencies"]["pyslang"]["available"]
+                        or not any(report["simulators"].values())):
+        return EXIT_TOOL_ERROR
+    return EXIT_PASS
+
+
 def _add_common_task_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--task", help="Path to portable task.json configuration")
     sp.add_argument("--task-id", help="Override task identifier shown in reports")
@@ -994,6 +1006,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_tb.add_argument("--top", help="Testbench top module")
     p_tb.add_argument("--keep-logs", type=Path, help="New directory for raw simulation logs")
     p_tb.set_defaults(func=_cmd_audit_tb)
+
+    p_doctor = sub.add_parser("doctor", help="Inspect Python dependencies and local EDA tools")
+    p_doctor.add_argument("--json", action="store_true", help="Emit JSON instead of the feature table")
+    p_doctor.add_argument("--tool-root", help="EDA toolchain directory")
+    p_doctor.add_argument("--fsdb-reader", help="Optional FSDB reader executable")
+    p_doctor.add_argument("--strict", action="store_true", help="Require pyslang and at least one simulation toolchain")
+    p_doctor.set_defaults(func=_cmd_doctor)
 
     return parser
 
