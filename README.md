@@ -4,13 +4,13 @@
 
 Use ChipJudge as the grading and causal-evidence audit layer on top of HWE-Bench, CirFix, or your team's internal RTL regression suite. Keep your existing task corpus and point ChipJudge at its RTL, waveforms, and regression fixtures through a portable `task.json`.
 
-[Version 0.2.0](pyproject.toml) · Python 3.10+ · [MIT License](LICENSE)
+[Version 0.3.0](pyproject.toml) · Python 3.10+ · [MIT License](LICENSE)
 
 **English** | [简体中文](README_zh.md)
 
 ---
 
-## v0.3.0-dev
+## v0.3.0
 
 [Start a local task](#start-a-local-task) · [Connect an RTL repository with VCD or FST](#read-only-workspace-with-vcd-or-fst) · [Connect a Verdi FSDB reader](#synopsys-verdi-fsdb)
 
@@ -450,8 +450,8 @@ Provenance checks, conservative ranking, and unit tests run with **zero EDA tool
 
 - [x] **v0.1.0:** Layer 0/1 overlay provenance & `` `ifdef `` macro stack verification, content-fingerprint union-find deduplication, symmetric AB/BA Bradley–Terry conservative ranker, transactional 6-gate anti-cheat patch guard (multi-line comment-aware lexer, `$clog2` allowlist, fresh-trace enforcement), and `abstain` / `minimal_diff` tie policies.
 - [x] **v0.2.0:** Deterministic AST and waveform verification, unified CLI, and offline audit reports.
-- [ ] Additional AST frontend adapters and broader multi-file SystemVerilog macro coverage.
-- [ ] **v0.3:** Pluggable assertion/SVA coverage oracle adapters.
+- [x] **v0.3.0:** Opaque submodule tri-state & X/Z verification, deterministic `audit-tb` mutation auditing, pluggable structural/FSDB backends with Verdi template, native `-f filelist.f`, read-only `chipjudge-mcp --workspace`, `doctor`/`init-task`, and 3-OS GitHub Actions CI.
+- [ ] Additional AST frontend adapters, pluggable SVA coverage oracles, and elaboration-time check tuning.
 - [ ] **v0.4:** Containerized sandbox runner templates (Docker / OCI) for reproducible blind multi-agent RTL benchmark harnesses.
 
 ---

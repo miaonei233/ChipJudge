@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.3.0-dev)
+## 0.3.0 (2026-12-07)
 
 - Recognize safe parameterized module instances in inactive RTL branches and validate multiline assertion macro casts across diff boundaries.
 - Generate deterministic XOR and XNOR mutants for RTL mutation audits.
