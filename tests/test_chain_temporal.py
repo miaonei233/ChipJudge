@@ -140,6 +140,39 @@ def _make_slice_vcd(start_t: int, end_t: int, val_bits: str) -> str:
     )
 
 
+def _replay_unknown_hop(q_before: str | None, q_after: str, from_ns: int, to_ns: int) -> dict:
+    width = len(q_after)
+    known = "0" * width
+    source_unknown = "x" * width
+    initial_q = f'b{q_before} "\n' if q_before is not None else ""
+    trace = f"""\
+$timescale 1ns $end
+$scope module dut $end
+$var wire {width} ! d $end
+$var reg {width} " q $end
+$upscope $end
+$enddefinitions $end
+#0
+b{known} !
+{initial_q}#{from_ns}
+b{source_unknown} !
+#{to_ns}
+b{q_after} "
+"""
+    chain = validate_causal_chain({
+        "faulty_driver": {"source": "dut.sv", "line_start": 2, "line_end": 2, "driven_signal": "q"},
+        "hops": [{"from_signal": "d", "from_time_ns": from_ns, "from_value": f"{width}'b{source_unknown}",
+                  "to_signal": "q", "to_time_ns": to_ns, "to_value": f"{width}'b{q_after.lower()}",
+                  "edge_kind": "sequential"}],
+        "violation": {"signal": "q", "time_ns": to_ns, "actual": f"{width}'b{q_after.lower()}", "expected": 0},
+    })
+    with TemporaryDirectory() as tmp:
+        vcd = Path(tmp) / "unknown.vcd"
+        vcd.write_text(trace, encoding="ascii")
+        with open_waveform(vcd) as backend:
+            return verify_causal_chain_temporal(backend, chain)
+
+
 class Engine2TemporalUnitTests(unittest.TestCase):
     def test_value_matching_multibit_and_four_state_xz(self) -> None:
         self.assertTrue(values_match(5, "0101"))
@@ -210,6 +243,27 @@ class Engine2TemporalUnitTests(unittest.TestCase):
                 self.assertEqual(r_ib["status"], "CONTRADICTED")
                 self.assertEqual(r_ib["reason"], "CHAIN_TEMPORAL_BACKFLOW")
                 self.assertEqual(r_ib["failed_hop_index"], 1)
+
+    def test_sequential_unknown_propagation_verifies_new_unknown_bits(self) -> None:
+        for before, after in (("0", "x"), ("0X", "ZX")):
+            with self.subTest(before=before, after=after):
+                result = _replay_unknown_hop(before, after, 10, 20)
+                self.assertEqual(result["status"], "SUPPORTED", result)
+                self.assertIs(result["hop_results"][0]["x_propagation_verified"], True)
+
+    def test_sequential_hop_cannot_claim_preexisting_unknown_bits(self) -> None:
+        for before, after in (("x", "x"), ("z0", "Z1"), ("XX", "X0")):
+            with self.subTest(before=before, after=after):
+                result = _replay_unknown_hop(before, after, 50, 60)
+                self.assertEqual(result["status"], "CONTRADICTED", result)
+                self.assertEqual(result["reason"], "PREEXISTING_X_NOT_CAUSED_BY_HOP")
+                self.assertEqual(result["failed_hop_index"], 0)
+
+    def test_sequential_unknown_propagation_requires_destination_baseline(self) -> None:
+        result = _replay_unknown_hop(None, "x", 10, 20)
+        self.assertEqual(result["status"], "INSUFFICIENT_EVIDENCE")
+        self.assertEqual(result["reason"], "HOP_TIME_OUT_OF_WAVEFORM_BOUNDS")
+        self.assertEqual(result["failed_hop_index"], 0)
 
     def test_split_time_indexed_backend_nonuniform_slices(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -315,6 +369,10 @@ class Engine2TemporalUnitTests(unittest.TestCase):
             self.assertIsNotNone(div)
             assert div is not None
             self.assertEqual(div["time_ns"], 30.0)
+            # RCA reads the violation point before seeking back for divergence.
+            self.assertEqual(flt.value_at("tb_counter.u_dut.cnt", 30), "00000101")
+            div_after_rewind = first_divergence_ns(ref, flt, "tb_counter.u_dut.cnt")
+            self.assertEqual(div_after_rewind, div)
 
 
 if __name__ == "__main__":

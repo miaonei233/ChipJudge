@@ -1,0 +1,164 @@
+# ==============================================================================
+# File          : tests/test_filelist.py
+# Author        : miaonei (喵内)
+# Version       : 0.3.0
+# Last Modified : 2026-12-06
+# License       : MIT (SPDX-License-Identifier: MIT)
+# Copyright     : Copyright (c) 2026 miaonei (喵内)
+# Description   : Test file-list resolution and its CLI entry points.
+# Change Log    :
+#   - 0.3.0 (2026-12-06): Add the initial implementation.
+# ==============================================================================
+
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch as mock_patch
+
+from chipjudge import load_task_config, parse_filelist
+from chipjudge.cli import main
+from examples.demo_05_v2_cli_audit import SUBMISSIONS, write_fixture
+
+
+class FilelistTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+
+    def put(self, name, text=""):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_parse_nested_filelists_comments_and_order(self):
+        first = self.put("rtl/capture space.sv")
+        second = self.put("nested/counter.sv")
+        for name in ("headers", "named+dir", "nested/defs", "after"):
+            (self.root / name).mkdir()
+        nested = self.put("nested/files.f", '+define+FROM_NESTED -Idefs counter.sv\n"../rtl/capture space.sv"\n')
+        outer = self.put("files.f", (
+            "# compiler arguments\n-sv --sv // allowed flags\n"
+            '+incdir+headers+"named+dir"\n'
+            '+define+ENABLE+TEXT="a+b // # not comments"\n'
+            '-D WIDTH=8 /* comment */ "rtl/capture space.sv"\n'
+            '-f nested/files.f\n-I headers\n+incdir+\n after\n'
+        ))
+        result = parse_filelist(outer, workspace_root=self.root)
+        self.assertEqual(result, {
+            "rtl": [first, second],
+            "include_dirs": [self.root / d for d in ("headers", "named+dir", "nested/defs", "after")],
+            "defines": ["ENABLE", "TEXT=a+b // # not comments", "WIDTH=8", "FROM_NESTED"],
+            "filelists": [outer, nested],
+        })
+
+    def test_cycle_and_maximum_depth_fail_closed(self):
+        outer = self.put("a.f", "-f nested/b.f")
+        self.put("nested/b.f", "-f ../a.f")
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            parse_filelist(outer)
+        with self.assertRaisesRegex(ValueError, "maximum depth 1"):
+            parse_filelist(outer, max_depth=1)
+
+    def test_missing_files_and_unsupported_options_fail_closed(self):
+        for argument, error in [
+            ("-y directory", "Unsupported filelist option"), ('"unfinished', "Unterminated quoted"),
+            ("/* unfinished", "Unterminated block"), ("-f", "Missing argument"),
+            ("-I./missing", "Missing filelist include directory"), ("missing.sv", "Missing filelist file"),
+        ]:
+            with self.subTest(argument=argument), self.assertRaisesRegex(ValueError, error):
+                parse_filelist(self.put("input.f", argument))
+
+    def test_every_filelist_path_is_workspace_contained(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        self.put("outside.sv")
+        self.put("outside.f")
+        outside = self.root / "external"
+        outside.mkdir()
+        for argument in ("../outside.sv", "-f ../outside.f", "+incdir+../external"):
+            with self.subTest(argument=argument), self.assertRaisesRegex(ValueError, "outside workspace"):
+                parse_filelist(self.put("workspace/files.f", argument), workspace_root=workspace)
+        with self.assertRaisesRegex(ValueError, "outside workspace"):
+            parse_filelist(self.root / "outside.f", workspace_root=workspace)
+
+    def test_workspace_containment_uses_symlink_targets(self):
+        target = self.put("external/outside.sv").parent
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        alias = workspace / "alias"
+        filelist = self.put("workspace/files.f", "alias/outside.sv")
+        if os.name == "nt":
+            linked = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(target)],
+                                    capture_output=True).returncode == 0
+        else:
+            alias.symlink_to(target, target_is_directory=True)
+            linked = True
+        if linked:
+            with self.assertRaisesRegex(ValueError, "outside workspace"):
+                parse_filelist(filelist, workspace_root=workspace)
+        else:
+            # Restricted Windows host runners can block junction creation.
+            resolve = Path.resolve
+            with mock_patch.object(type(alias), "resolve", lambda path: target / "outside.sv"
+                                   if path == alias / "outside.sv" else resolve(path)):
+                with self.assertRaisesRegex(ValueError, "outside workspace"):
+                    parse_filelist(filelist, workspace_root=workspace)
+
+    def run_cli(self, *args):
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(list(map(str, args)))
+        self.assertEqual(code, 0, f"{out.getvalue()}\n{err.getvalue()}")
+        return json.loads(out.getvalue())
+
+    def test_cli_and_task_filelists_replay_and_audit(self):
+        _, patch = write_fixture(self.root)
+        capture = self.root / "rtl" / "capture.sv"
+        core = self.put("rtl.f", "+define+CAPTURE_ENABLED\n+incdir+headers\nrtl/capture.sv\n")
+        another = self.put("other.f", "extra.sv\nrtl/capture.sv\n")
+        extra = self.put("extra.sv", "module spare; endmodule\n")
+        # Exercise the include and define in the AST without shifting the anchored assignment.
+        self.put("headers/capture.svh", "")
+        capture.write_text('module capture(input logic clk, d, enable, output wire y);\n'
+                           '  logic q;\n  always_ff @(posedge clk) q <= d;\n'
+                           '  assign y = q;\nendmodule\n'
+                           + chr(96) + 'include "capture.svh"\n', encoding="utf-8")
+        answer = self.put("answer.json", json.dumps(SUBMISSIONS[0][1]))
+        faulty = self.root / "faulty.vcd"
+        reference = self.root / "reference.vcd"
+        verify = self.run_cli("verify-rca", "-f", core, "-f", another, "--rtl", capture,
+                              "-I", self.root / "headers", "--answer", answer,
+                              "--waveform", faulty, "--ref-waveform", reference)
+        self.assertEqual(verify["verdicts"]["rca"]["status"], "SUPPORTED")
+        for filelist in ("rtl.f", ["rtl.f", "other.f"]):
+            task = self.put("task.json", json.dumps({
+                "rtl_dir": "rtl", "filelist": filelist, "waveform": "faulty.vcd",
+                "ref_waveform": "reference.vcd", "allowed_rtl": ["capture.sv"],
+            }))
+            loaded = load_task_config(task)
+            self.assertEqual(loaded["rtl"], [capture, extra] if isinstance(filelist, list) else [capture])
+            audit = self.run_cli("audit", "--task", task, "-f", core, "--answer", answer,
+                                 "--patch", patch, "--guard-only")
+            self.assertEqual(audit["evidence_level"], "L3_CAUSALLY_PROVEN")
+
+    def test_other_cli_entry_points_and_invalid_inputs(self):
+        _rtl, patch = write_fixture(self.root)
+        lst = self.put("rtl.f", "rtl/capture.sv\n")
+        result = self.run_cli("judge-patch", "-f", lst, "--patch", patch, "--guard-only")
+        self.assertEqual(result["patch_guard"]["status"], "PASSED")
+        self.put("rtl/mutable.sv", "module mutable(input logic a,b, output logic y); assign y=a&b; endmodule\n")
+        preview = self.run_cli("audit-tb", "-f", lst, "--rtl", self.root / "rtl/mutable.sv", "--dry-run-mutants")
+        self.assertEqual(preview["status"], "PREVIEW")
+        self.assertTrue(preview["mutants"])
+        err = StringIO()
+        with redirect_stderr(err):
+            code = main(["verify-rca", "-f", str(self.root / "missing.f")])
+        self.assertEqual(code, 3)
+        self.assertIn("Missing filelist file", err.getvalue())

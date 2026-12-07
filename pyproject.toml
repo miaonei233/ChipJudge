@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chipjudge"
-version = "0.2.0"
+version = "0.3.0"
 description = "Fail-closed evidence verification, Bradley-Terry conservative ranking, and anti-cheat RTL patch judging for chip debugging agents."
 readme = "README.md"
 license = "MIT"
@@ -45,12 +45,16 @@ Issues = "https://github.com/miaonei233/ChipJudge/issues"
 ast = [
     "pyslang",
 ]
+fst = [
+    "pylibfst",
+]
 dev = [
     "pytest>=7.4",
 ]
 
 [project.scripts]
 chipjudge = "chipjudge.cli:main"
+chipjudge-mcp = "chipjudge.mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["chipjudge*"]

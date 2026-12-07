@@ -14,6 +14,9 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+from difflib import unified_diff
+from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -32,6 +35,7 @@ from chipjudge import (
     verify_hop,
     verify_patch_signal_alignment,
 )
+from chipjudge.cli import main as cli_main
 from chipjudge.sim_runner import _parse_verilator_classes, simulate
 
 
@@ -51,6 +55,21 @@ module dut(
   end
   assign out_sig = q_reg;
   assign noise_out = ~noise_in;
+endmodule
+"""
+
+
+OPAQUE_RTL = """\
+module dut(input logic src, noise, output logic dst, noise_out);
+  logic feed, result, unused;
+  assign feed = src;
+  missing_ip black_box (
+    .a(feed),
+    .b(result)
+  );
+  missing_ip unrelated (.a(noise), .b(unused));
+  assign dst = result;
+  assign noise_out = noise;
 endmodule
 """
 
@@ -139,6 +158,105 @@ class Engine1AstStructureTests(unittest.TestCase):
         self.assertEqual(comb_as_seq["status"], "CONTRADICTED")
         self.assertEqual(comb_as_seq["reason"], "EDGE_KIND_MISMATCH_COMB_AS_SEQ")
 
+    def test_opaque_hop_is_unverified_in_structure_single_and_cli_audit(self) -> None:
+        chain = {
+            "faulty_driver": {"source": "dut.sv", "line_start": 3, "line_end": 3, "driven_signal": "feed"},
+            "hops": [{"from_signal": "src", "to_signal": "dst", "edge_kind": "combinational"}],
+            "violation": {"signal": "dst", "actual": 0, "expected": 1},
+        }
+        graph = build_signal_graph([("dut.sv", OPAQUE_RTL)])
+        result = verify_causal_chain_structure(graph, validate_causal_chain(chain))
+        self.assertEqual(result["status"], "UNVERIFIED_STRUCTURE")
+        self.assertEqual(result["reason"], "UNVERIFIED_OPAQUE_SUBMODULE")
+        self.assertEqual(result["failed_hop_index"], 0)
+        self.assertEqual(result["hop_checks"][0]["opaque_modules"], ["missing_ip"])
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            rtl = bundle / "dut.sv"
+            rtl.write_bytes(OPAQUE_RTL.encode("utf-8"))
+            answer = {
+                "schema_version": 2,
+                "root_cause": "A result may depend on the feed signal through the unresolved instance",
+                "causal_chain": chain,
+                "evidence": [{"kind": "rtl", "source": "dut.sv",
+                              "locator": {"line_start": 3, "line_end": 3},
+                              "expected_text": "assign feed = src;"}],
+                "claims": [{"id": "c1", "claim_type": "root_cause",
+                            "statement": "Possible black-box dependency", "evidence_refs": [1]}],
+            }
+            answer_path = bundle / "answer.json"
+            answer_path.write_text(json.dumps(answer), encoding="utf-8")
+            (bundle / "manifest.json").write_text(json.dumps({
+                "schema_version": 0, "run_id": "opaque-test", "public_input_sha256": hashes(bundle),
+            }), encoding="utf-8")
+            verdict = judge_single(bundle=bundle)
+            self.assertEqual(verdict["verdicts"]["rca"]["status"], "INSUFFICIENT_EVIDENCE")
+            self.assertEqual(verdict["evidence_level"], "L1_OBSERVATION_ONLY")
+
+            patch = root / "candidate.patch"
+            fixed = OPAQUE_RTL.replace("assign feed = src;", "assign feed = ~src;")
+            patch.write_bytes("".join(unified_diff(
+                OPAQUE_RTL.splitlines(keepends=True), fixed.splitlines(keepends=True),
+                fromfile="a/dut.sv", tofile="b/dut.sv",
+            )).encode("utf-8"))
+            for extra in ([], ["--patch", str(patch), "--allowed", "dut.sv", "--guard-only"]):
+                with self.subTest(with_patch=bool(extra)), redirect_stdout(StringIO()) as stdout:
+                    code = cli_main(["audit", "--answer", str(answer_path),
+                                     "--rtl-dir", str(bundle), "--rtl", str(rtl), *extra])
+                payload = json.loads(stdout.getvalue())
+                self.assertEqual(code, 3, payload)
+                self.assertEqual(payload["evidence_level"], "L1_OBSERVATION_ONLY")
+                self.assertEqual(payload["verdicts"]["rca"]["status"], "INSUFFICIENT_EVIDENCE")
+                self.assertEqual(payload["verdicts"]["rca"]["reason"], "UNVERIFIED_OPAQUE_SUBMODULE")
+
+    def test_unrelated_opaque_boundaries_keep_disconnected_hops_contradicted(self) -> None:
+        graph = build_signal_graph([("dut.sv", OPAQUE_RTL)])
+        for source, target in (("src", "noise_out"), ("noise", "dst")):
+            with self.subTest(source=source, target=target):
+                result = verify_hop(graph, {
+                    "from_signal": source, "to_signal": target, "edge_kind": "combinational",
+                })
+                self.assertEqual(result["status"], "CONTRADICTED")
+                self.assertEqual(result["reason"], "DISCONNECTED_CAUSE_HOP")
+
+    def test_driver_anchor_on_opaque_instance_is_unverified(self) -> None:
+        graph = build_signal_graph([("dut.sv", OPAQUE_RTL)])
+        instance = graph.opaque_instances[0]
+        self.assertEqual((instance.parent_mod, instance.inst_name, instance.child_mod),
+                         ("dut", "black_box", "missing_ip"))
+        self.assertEqual(instance.connected_signals, {"feed", "result"})
+        self.assertEqual((instance.line_start, instance.line_end), (4, 7))
+        driver = {"source": "dut.sv", "line_start": 6, "line_end": 6, "driven_signal": "result"}
+        result = verify_driver_ownership(graph, driver)
+        self.assertEqual(result["status"], "UNVERIFIED_STRUCTURE")
+        self.assertEqual(result["reason"], "DRIVER_IN_OPAQUE_SUBMODULE")
+        chain_result = verify_causal_chain_structure(graph, {"faulty_driver": driver})
+        self.assertEqual(chain_result["status"], result["status"])
+        self.assertEqual(chain_result["reason"], result["reason"])
+        self.assertIsNone(chain_result["failed_hop_index"])
+        for wrong_anchor in ({"line_start": 3}, {"source": "other.sv"}, {"driven_signal": "noise"}):
+            with self.subTest(wrong_anchor=wrong_anchor):
+                self.assertEqual(verify_driver_ownership(graph, {**driver, **wrong_anchor})["status"],
+                                 "CONTRADICTED")
+        explicit = verify_driver_ownership(graph, {**driver, "line_start": 3, "line_end": 3,
+                                                  "driven_signal": "feed"})
+        self.assertEqual(explicit["status"], "SUPPORTED")
+
+    def test_opaque_positional_ports_are_recorded_but_open_ports_are_not(self) -> None:
+        graph = build_signal_graph([("dut.sv", """\
+module dut(input logic a, input logic spare, output logic y);
+  missing_ip positional(a, y);
+  missing_ip partial(.spare(), .out(y));
+endmodule
+""")])
+        def hop(source):
+            return verify_hop(graph, {"from_signal": source, "to_signal": "y", "edge_kind": "combinational"})
+        self.assertEqual(hop("a")["reason"], "UNVERIFIED_OPAQUE_SUBMODULE")
+        self.assertEqual(hop("spare")["reason"], "DISCONNECTED_CAUSE_HOP")
+
     def test_cross_module_port_fanin_cone_across_two_files(self) -> None:
         child_sv = """\
 module sub_unit(input logic clk, input logic req_i, output logic gnt_o);
@@ -185,6 +303,99 @@ endmodule
         res = verify_patch_signal_alignment(graph, wrong_mod, chain)
         self.assertEqual(res["status"], "CONFLICT")
         self.assertEqual(res["reason"], "PATCH_RCA_SIGNAL_MISMATCH")
+
+    def test_patch_signals_include_assignments_under_changed_if_guard(self) -> None:
+        before = """module dut(input logic ready, pending, hold, output logic pop, valid, spare);
+always_comb begin
+    if (ready) begin
+        pop = 1'b1;
+        valid = !hold;
+    end
+    if (pending) spare = 1'b0;
+end
+endmodule
+"""
+        after = before.replace("if (ready)", "if (ready && !pending)")
+        self.assertEqual(extract_patch_modified_signals([("dut.sv", before)], [("dut.sv", after)]),
+                         {"dut": {"pop", "valid"}})
+        guarded = next(rec for rec in build_signal_graph([("dut.sv", after)]).assignments
+                       if rec.lhs_signals == ("pop",))
+        self.assertEqual(guarded.control_guard_path, (("if", "", "ready && ! pending"),))
+        self.assertEqual(guarded.rhs_signals, ("pending", "ready"))
+
+    def test_patch_signals_include_changed_case_selector_and_matching_arm(self) -> None:
+        before = """module dut(input logic [1:0] state, next_state, output logic a, b, fallback);
+always_comb case (state)
+    2'd0: a = 1'b1;
+    2'd1: b = 1'b1;
+    default: fallback = 1'b0;
+endcase
+endmodule
+"""
+        for old, new, signals in (
+            ("case (state)", "case (next_state)", {"a", "b", "fallback"}),
+            ("2'd0: a", "2'd2: a", {"a", "fallback"}),
+        ):
+            with self.subTest(old=old):
+                after = before.replace(old, new)
+                self.assertEqual(extract_patch_modified_signals([("dut.sv", before)], [("dut.sv", after)]),
+                                 {"dut": signals})
+
+    def test_patch_signals_include_assignment_moved_between_if_and_else(self) -> None:
+        before = """module dut(input logic en, mode, output logic q, r, unaffected);
+always_comb begin
+    if (en) begin
+        if (mode) q = 1;
+        else r = 0;
+    end
+    unaffected = mode;
+end
+endmodule
+"""
+        after = before.replace("if (mode) q = 1;\n        else r = 0;",
+                               "if (mode) r = 0;\n        else q = 1;")
+        self.assertEqual(extract_patch_modified_signals([("dut.sv", before)], [("dut.sv", after)]),
+                         {"dut": {"q", "r"}})
+
+    def test_patch_signals_ignore_comment_spacing_and_unchanged_branches(self) -> None:
+        before = """module dut(input logic a,b, output logic q,r);
+always_comb begin
+    if (a && b) q = a | b;
+    else if (b) r = a;
+end
+endmodule
+"""
+        comment = before.replace("a && b", "a/* enable */&&\n          b").replace("a | b", "a|b // data\n")
+        self.assertEqual(extract_patch_modified_signals([("dut.sv", before)], [("dut.sv", comment)]), {})
+        unrelated = comment.replace("else if (b)", "else if (a)")
+        self.assertEqual(extract_patch_modified_signals([("dut.sv", before)], [("dut.sv", unrelated)]),
+                         {"dut": {"r"}})
+
+    def test_patch_signals_follow_parameter_values_aliases_guards_and_widths(self) -> None:
+        before = """module dut #(parameter W = 4)
+    (input logic [W-1:0] payload, extra, input logic bit_in,
+     output logic [W-1:0] wide, output logic payload_bit, extra_bit, selected, below_limit, untouched);
+    localparam LIMIT = W + 1, MODE = 0, UNUSED = 100;
+    typedef logic [LIMIT-1:0] word_t;
+    word_t scratch;
+    assign scratch = '0;
+    assign wide = '0;
+    assign payload_bit = payload[0];
+    assign extra_bit = extra[0];
+    assign selected = bit_in ^ MODE;
+    assign untouched = bit_in;
+    if (MODE) assign below_limit = 1'b1;
+    else assign below_limit = (bit_in < LIMIT);
+endmodule
+"""
+        for old, new, expected in (
+            ("W = 4", "W = 8", {"scratch", "wide", "payload_bit", "extra_bit", "below_limit"}),
+            ("MODE = 0", "MODE = 1", {"selected", "below_limit"}),
+            ("UNUSED = 100", "UNUSED = 200", set()),
+        ):
+            with self.subTest(old=old):
+                actual = extract_patch_modified_signals([("dut.sv", before)], [("dut.sv", before.replace(old, new))])
+                self.assertEqual(actual, {"dut": expected} if expected else {})
 
     def test_ast_semantic_guard_handles_unseen_vendor_assertion_macros(self) -> None:
         with TemporaryDirectory() as tmp:

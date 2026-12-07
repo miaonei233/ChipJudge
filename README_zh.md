@@ -4,15 +4,33 @@
 
 它可以作为 HWE-Bench、CirFix 或芯片团队内部回归集之上的确定性阅卷与因果证据链审计层。评测方沿用已有题库，通过可移植的 `task.json` 接入 RTL、波形和回归用例。
 
-[![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-informational.svg)](pyproject.toml)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[Version 0.3.0](pyproject.toml) · Python 3.10+ · [MIT License](LICENSE)
 
 [English](README.md) | **简体中文**
 
 ---
 
-## 五分钟快速上手（离线演示）
+## v0.3.0
+
+[创建并运行本地任务](#创建并运行本地任务) · [用 VCD 或 FST 接入芯片仓库](#使用-vcd-或-fst-的只读工作区) · [绑定 Verdi FSDB 读取器](#synopsys-verdi-fsdb)
+
+### 创建并运行本地任务
+
+用 `chipjudge doctor` 检查工具与功能可用性。用 `--json` 获取结构化结果。若要求安装 pyslang 且能找到至少一套仿真工具链，使用 `--strict`。探测检查可执行文件与配置。
+
+```sh
+python -m pip install -e ".[ast]"
+chipjudge doctor --json
+chipjudge init-task counter-task
+cd counter-task
+chipjudge verify-rca --task task.json --answer answer.json
+chipjudge audit --task task.json --answer answer.json --patch fix.patch --guard-only
+chipjudge audit-tb --task task.json --dry-run-mutants
+```
+
+原生 FST 回放可安装 `fst` extra。任务模板附带强、弱测试台。安装 Icarus 后，可在任务目录运行 `chipjudge audit-tb --task task.json --simulator icarus --keep-logs counter-logs`，日志目录需为新目录。摘要包含脱敏的错误片段，工具或环境故障返回退出码 `4`。
+
+### 五分钟快速上手（离线演示）
 
 准备 Python 3.10+ 和 `PATH` 上的 Git，安装带 AST 前端的 ChipJudge，即可在仓库根目录一键跑通离线演示（无需联网、大模型或仿真器）：
 
@@ -22,6 +40,146 @@ python -B -X utf8 examples/demo_05_v2_cli_audit.py --output-dir demo-reports
 ```
 
 脚本会在临时目录构造极简同步电路、合成故障/参考 VCD 波形和合法补丁，依次对三份答卷裁决并排位：正确答卷得 `L3_CAUSALLY_PROVEN`（退出码 `0`）、晚拍采样答卷触发 `SYMPTOM_AS_CAUSE` 得 `L0_REJECTED`（退出码 `2`）、仅观察答卷得 `L1_OBSERVATION_ONLY`（退出码 `3`），`rank` 选出 `correct`（退出码 `0`）。随后直接打开 `demo-reports/ranking.html` 或 `audit_*.html`（同步生成 Markdown 版本）即可查看报告。
+
+### RTL 编译文件列表
+
+`verify-rca`、`judge-patch`、`audit` 和 `audit-tb` 均支持 `-f`，可重复传入。任务配置也可用 `"filelist"` 指定一个路径或路径数组，路径相对于 `task.json`。
+
+```text
+# filelist.f
++incdir+rtl/include+vendor/include
++define+SYNTHESIS
+-f vendor/cores.f
+"rtl/counter.sv"
+```
+
+```bash
+chipjudge verify-rca -f filelist.f --answer answer.json --waveform traces/fault.fst --ref-waveform traces/reference.fst
+chipjudge audit --task task.json -f filelist.f --answer answer.json --patch fix.patch --guard-only
+```
+
+每份列表中的路径以该列表所在目录为基准。ChipJudge 按首次出现顺序合并 RTL、包含目录和宏定义，支持 `-I`、`-D`、注释及带引号的含空格路径。只忽略 `-sv` 和 `--sv`。遇到未知选项、路径缺失或循环引用时退出码为 3。
+
+### 测试台变异充分性审计
+
+对公开 RTL 文件运行仅使用 AST 的变异预览。
+
+```shell
+python -m chipjudge audit-tb --rtl dut.sv --max-mutants 12 --dry-run-mutants --out-json mutants.json
+```
+
+`--rtl-dir` 可查找 RTL 文件，`--task` 可读取任务配置。实际仿真时，通过 `--testbench tb.sv` 或任务的 `spec.testbench` 提供可信测试台，再选择 `--simulator icarus` 或 `--simulator verilator`，按需设置 `--top`。仿真运行失败视为击杀。编译错误从分母剔除，超时计入分母且不计为击杀。原始 RTL 基线必须通过。用 `--min-kill-rate` 设置阈值，用 `--report-md` 和 `--report-html` 导出离线报告。
+
+RTL 使用头文件或编译宏时，可运行 `chipjudge audit-tb -f filelist.f --dry-run-mutants`。Python 变异接口接收 `include_dirs` 和 `defines` 关键字参数。MCP 工作区的变异预览接收同名数组，包含目录以工作区为基准。变异位置限定在目标源文件内，避开头文件和宏展开。
+
+[演示 06](examples/demo_06_tb_mutation_audit.py) 对比纯 Python 真值表测试与恒通过测试，生成四份报告，无需仿真器。
+
+```shell
+python -B -X utf8 examples/demo_06_tb_mutation_audit.py --output-dir demo-reports
+```
+
+### 结构与波形后端
+
+自定义结构后端可实现 `StructuralBackend.build_graph()`。`build_signal_graph()` 默认使用 `SlangStructuralBackend`。`FsdbSliceWaveformBackend` 使用你配置的本地读取器和 FSDB 切片索引。索引中的路径相对于索引文件。切片允许有空档或共享端点，共享端点归后一个切片。
+
+```json
+[
+  {"path": "slice_001.fsdb", "t_start_ns": 0, "t_end_ns": 1000},
+  {"path": "slice_002.fsdb", "t_start_ns": 1000, "t_end_ns": 2500}
+]
+```
+
+在 `verify-rca` 或 `audit` 中传入 `--fsdb-index slices.json --fsdb-reader fsdb-json-reader`，即可接入符合协议的读取器，例如封装 Verdi `fsdbreport` 的脚本。参考波形用 `--ref-fsdb-index`，读取器参数可重复传入 `--fsdb-reader-arg`。读取器从 stdin 接收含 `operation` 和 `path` 的 JSON 对象。`signals` 输出完整信号名数组。`value_at` 读取 `signal` 和 `time_ns`，输出四态位串或 `null`。`transitions` 读取 `signal`、`start_ns` 和 `end_ns`，输出窗口内有序的 `[time_ns, value]` 对。窗口起点有值时一并返回。请求时间使用十进制纳秒字符串。读取器失败或超时时退出码为 `4`。可用 [Verdi 读取器模板](examples/fsdb_verdi_reader_template.py)接入本地 `fsdbreport`。用多个 `--signal` 填写信号目录，通过 `--fsdb-reader python --fsdb-reader-arg examples/fsdb_verdi_reader_template.py` 及相应读取器参数启动。请核对本机 Verdi 版本的时间单位及窗口起点采样。运行 `python examples/fsdb_verdi_reader_template.py --self-test` 可离线校验 CSV 解析。详见[适配器实现](chipjudge/fsdb_adapter.py)。
+
+### MCP stdio 服务
+
+安装 AST extra 后，在 MCP 客户端注册本地 `chipjudge-mcp` 命令。
+
+```json
+{
+  "mcpServers": {
+    "chipjudge": {"command": "chipjudge-mcp", "args": []}
+  }
+}
+```
+
+服务提供 RCA 核验、静态补丁守卫、公开联合审计、排序和变异预览。将 RTL 文本放入 `rtl_sources`，键为相对文件名，并按工具需要提供 `causal_chain`、统一格式 `patch` 或可选 `waveform_vcd` 文本。变异预览接收 `source_text`，排序接收 `candidates` 数组。内联模式使用随请求提交的数据，支持自包含的 Verilog 宏与指令。外部源文件指令（例如 `` `include ``）会被拒绝。静态补丁守卫在临时目录中调用 Git。详见[MCP 工具参数](chipjudge/mcp_server.py)。
+
+#### 使用 VCD 或 FST 的只读工作区
+
+原生 FST 回放需要安装 `chipjudge[ast,fst]`，VCD 回放安装 `chipjudge[ast]` 即可。以下配置假定 MCP 客户端从芯片仓库 `chip_repo` 的上级目录启动。若目录布局不同，将 `--workspace` 改为芯片仓库的位置。对应的终端命令是 `chipjudge-mcp --workspace chip_repo`。
+
+```json
+{
+  "mcpServers": {
+    "chipjudge": {
+      "command": "chipjudge-mcp",
+      "args": ["--workspace", "chip_repo"]
+    }
+  }
+}
+```
+
+将[编译文件列表](#rtl-编译文件列表)放在 `chip_repo/filelist.f`。调用 `chipjudge_verify_rca` 时，按实际任务调整路径、信号、源文件锚点和时间戳。使用 VCD 时，同样填写以下字段，将路径换成对应的 `.vcd` 文件。
+
+```json
+{
+  "filelist": "filelist.f",
+  "waveform_paths": ["traces/fault.fst"],
+  "ref_waveform_paths": ["traces/reference.fst"],
+  "causal_chain": {
+    "faulty_driver": {"source": "rtl/counter.sv", "module": "counter", "line_start": 3, "line_end": 3, "driven_signal": "cnt"},
+    "hops": [
+      {"from_signal": "rst_n", "from_time_ns": 25, "from_value": 1,
+       "to_signal": "cnt", "to_time_ns": 30, "to_value": 5, "edge_kind": "sequential"}
+    ],
+    "violation": {"signal": "cnt", "time_ns": 30, "actual": 5, "expected": 2}
+  }
+}
+```
+
+也可以传入 `rtl_files`、`include_dirs` 和 `defines` 数组。调用 `chipjudge_audit_public` 时，添加 `"patch_path": "fix.patch"` 或内联 `patch`，并可用 `"allowed_rtl": ["rtl/counter.sv"]` 限定补丁范围。`chipjudge_judge_patch_guard` 接收相同的补丁参数。变异预览可传入 `"source_path": "rtl/counter.sv"`。
+
+工具参数中的路径相对于工作区。路径检查覆盖嵌套文件列表、FSDB 切片、Verilog 字面量包含文件和符号链接目标。双引号包含语句从源文件目录和配置的包含目录查找，尖括号包含语句从配置的包含目录查找。ChipJudge 将 RTL、头文件和补丁暂存在工作区之外的临时目录。系统临时目录需位于工作区外。补丁目标必须是本次选中的 RTL 源文件，且不能同时作为本次审计的包含文件。
+
+#### Synopsys Verdi FSDB
+
+安装 AST 扩展，并将 Verdi 的 `fsdbreport` 加入 PATH。以下配置假定客户端从 `ChipJudge` 和 `chip_repo` 两个检出目录的共同上级启动。用固定参数指定 [Verdi 读取器模板](examples/fsdb_verdi_reader_template.py)；每个信号各传一次 `--fsdb-reader-arg=--signal`，下一项填写信号名。传入以短横线开头的参数时保留等号。
+
+```json
+{
+  "mcpServers": {
+    "chipjudge": {
+      "command": "chipjudge-mcp",
+      "args": [
+        "--workspace", "chip_repo",
+        "--fsdb-reader", "python",
+        "--fsdb-reader-arg=ChipJudge/examples/fsdb_verdi_reader_template.py",
+        "--fsdb-reader-arg=--signal",
+        "--fsdb-reader-arg=tb_counter.u_dut.cnt",
+        "--fsdb-timeout", "10.0"
+      ]
+    }
+  }
+}
+```
+
+用 `"fsdb_index": "traces/fault.json"` 替换 `waveform_paths`。有参考波形时，用 `"ref_fsdb_index": "traces/reference.json"` 替换 `ref_waveform_paths`。索引中的切片路径相对于索引文件，且须位于工作区内。
+
+```json
+[
+  {"path": "fault-000.fsdb", "t_start_ns": 0, "t_end_ns": 20},
+  {"path": "fault-001.fsdb", "t_start_ns": 20, "t_end_ns": 40}
+]
+```
+
+读取器程序、固定参数和超时由服务启动者配置。请绑定受信任的只读读取器。单测使用离线 `fsdbreport` 桩验证该模板。
+
+### 工业 RTL 补丁分析
+
+补丁与 RCA 对齐会检查赋值所在的 `if` / `case` 条件、分支变化，以及赋值或信号位宽依赖的模块级常量。纯注释或空白变更不会计入修改信号。
+
+整文件补丁守卫支持经 AST 校验的综合属性、字符串参数初值、SVA 序列周期和安全展开的寄存器宏，也支持成对的条件编译指令，并继续保护未激活分支中的断言。普通 RTL 赋值中的字符串、过程仿真延时和仿真系统任务仍会被拒绝。
 
 ## v2 命令行用法
 
@@ -107,9 +265,9 @@ python -B -X utf8 examples/demo_04_single_result.py --simulator verilator --yosy
 在 Windows 上，如果 `yowasp-yosys.exe` 启动失败，可以用 MSYS2 UCRT64 的 Python 运行已安装的 YoWASP。先用带 pip 的 Python 将 YoWASP 安装到单独目录，再调整以下路径。示例使用 PowerShell。
 
 ```powershell
-$suite = 'C:\tools\oss-cad-suite'
-$msys = 'C:\msys64'
-$edaPython = 'C:\tools\chipjudge-eda-python'
+$suite = (Resolve-Path 'oss-cad-suite').Path
+$msys = (Resolve-Path 'msys64').Path
+$edaPython = Join-Path $env:TEMP 'chipjudge-eda-python'
 python -m pip install --target $edaPython "yowasp-yosys==0.71.0.0.post1285"
 $env:PATH = "$msys\usr\bin;$msys\ucrt64\bin;$env:PATH"
 $env:PYTHONPATH = $edaPython
@@ -188,7 +346,7 @@ ChipJudge 的核心机制在一项冻结的历史评测研究中通过了 8 个�
 
 ### 独立交叉验证亮点（CP6：`verilog-axis` 与 `verilog-axi`）
 
-为防止单次运行偶然性或评测偏差，针对基于 [alexforencich/verilog-axis](https://github.com/alexforencich/verilog-axis)（`axis_adapter.v`、`axis_pipeline_fifo.v`、`axis_fifo.v`、`axis_frame_len.v`）与 [alexforencich/verilog-axi](https://github.com/alexforencich/verilog-axi)（`axi_ram_wr_if.v`）5 个真实历史 Bug 修复提交构建的 CP6 基准，使用宿主机原生 EDA 工具链（CPython 3.13 + Icarus Verilog / `cocotb` / `MyHDL` / Yosys）对照密封 SHA-256 清单进行了端到端独立复跑：
+为防止单次运行偶然性或评测偏差，针对基于 `alexforencich/verilog-axis`（`axis_adapter.v`、`axis_pipeline_fifo.v`、`axis_fifo.v`、`axis_frame_len.v`）与 `alexforencich/verilog-axi`（`axi_ram_wr_if.v`）5 个真实历史 Bug 修复提交构建的 CP6 基准，使用宿主机原生 EDA 工具链（CPython 3.13 + Icarus Verilog / `cocotb` / `MyHDL` / Yosys）对照密封 SHA-256 清单进行了端到端独立复跑：
 
 | 核验指标 | 基线原跑 | 独立复跑 | 一致性 |
 | :--- | :---: | :---: | :---: |
@@ -323,7 +481,7 @@ chipjudge/
 
 ### EDA 工具链配置与宿主安全边界（仅运行 `sim_runner` 与完整 `judge()` 时需要）
 
-证据溯源核验、保守排序器与全部单元测试均**无需任何 EDA 工具**（`apply_patch()` 与补丁守卫单测需 `PATH` 中有 `git`）。如需调用 `chipjudge.judge()` 或 `chipjudge.simulate()` 运行真实动态仿真与 Yosys 综合检查，请确保 `iverilog`、`vvp` 与 `yosys` 在系统 `PATH` 中，或将环境变量 `CHIPJUDGE_EDA_ROOT` / `OSS_CAD_SUITE` 指向 [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build) 安装目录。
+证据溯源核验、保守排序器与全部单元测试均**无需任何 EDA 工具**（`apply_patch()` 与补丁守卫单测需 `PATH` 中有 `git`）。如需调用 `chipjudge.judge()` 或 `chipjudge.simulate()` 运行真实动态仿真与 Yosys 综合检查，请确保 `iverilog`、`vvp` 与 `yosys` 在系统 `PATH` 中，或将环境变量 `CHIPJUDGE_EDA_ROOT` / `OSS_CAD_SUITE` 指向 OSS CAD Suite 安装目录。
 
 > **执行安全边界：** 本机 `git`、`iverilog`、`vvp` 与 `yosys` 子进程均以调用方当前的宿主操作系统权限与环境运行（仅使用独立临时目录），ChipJudge 本身不提供操作系统内核/容器级沙箱隔离。运行不可信来源的 RTL 或测试台时，请务必在隔离的容器或虚拟机中执行。
 
@@ -333,8 +491,8 @@ chipjudge/
 
 - [x] **v0.1.0：** Layer 0/1 Overlay 溯源与 `` `ifdef `` 宏栈核验、内容指纹并查集去重、对称 AB/BA 贝叶斯 Bradley–Terry 保守排序器、事务隔离 6 门控防作弊补丁守卫（字符串与跨行注释感知词法器、`$clog2` 可综合白名单、新鲜轨迹强校验、多文件异常回滚）与 `abstain` / `minimal_diff` 平局策略。
 - [x] **v0.2.0** 已提供确定性 AST 和波形校验、统一命令行及离线审计报告。
-- [ ] 扩展 AST 前端适配与跨文件宏覆盖范围，优化大规模 SoC 的轻量校验，探索轻量 Yosys 形式等价检查（CEC）。
-- [ ] **v0.3：** 可插拔 SVA 断言/覆盖率判分适配器。
+- [x] **v0.3.0：** 黑盒边界三态与先验 X/Z 核验、`audit-tb` 确定性测试台变异审计、可插拔结构/FSDB 后端与 Verdi 模板、原生 `-f filelist.f`、`chipjudge-mcp --workspace` 只读工作区、`doctor`/`init-task` 及三平台 GitHub Actions CI。
+- [ ] 扩展更多 AST 前端适配、可插拔 SVA 覆盖率适配器与编译期检查优化。
 - [ ] **v0.4：** 容器化隔离评测模板（Docker / OCI），支持可复现的盲测多智能体 RTL 评测流水线。
 
 ---

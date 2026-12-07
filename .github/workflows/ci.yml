@@ -8,13 +8,18 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONUTF8: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.10", "3.12"]
-
     steps:
       - uses: actions/checkout@v6
         with:
@@ -22,9 +27,48 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install ChipJudge
+      - name: Install ChipJudge and its AST frontend
         run: python -m pip install -e ".[ast]"
       - name: Run unit tests
         run: python -B -X utf8 -m unittest discover -s tests -v
-      - name: Run the offline audit demo
-        run: python -B -X utf8 examples/demo_05_v2_cli_audit.py --output-dir demo-reports
+      - name: Run offline demos
+        run: |
+          python -B -X utf8 examples/demo_05_v2_cli_audit.py --output-dir demo-reports
+          python -B -X utf8 examples/demo_06_tb_mutation_audit.py --output-dir demo-reports
+      - name: Check entry points and environment
+        run: |
+          chipjudge doctor --json
+          chipjudge --help
+          chipjudge-mcp --help
+
+  minimal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e .
+      - name: Test standard-library operation and optional dependency diagnostics
+        run: |
+          python -B -X utf8 -m unittest discover -s tests -p test_headers.py -v
+          python -B -X utf8 -m unittest discover -s tests -p test_provenance.py -v
+          python -B -X utf8 -m unittest discover -s tests -p test_ranker.py -v
+          python -B -X utf8 tests/ci_smoke.py minimal
+
+  icarus:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install Icarus
+        run: sudo apt-get update && sudo apt-get install -y iverilog
+      - run: python -m pip install -e ".[ast]"
+      - name: Audit strong and weak testbenches
+        run: python -B -X utf8 tests/ci_smoke.py icarus

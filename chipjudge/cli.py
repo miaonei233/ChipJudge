@@ -17,6 +17,9 @@ Subcommands:
   - ``judge-patch`` : Verify an RTL patch via AST anti-cheat guard and optional public/hidden simulation.
   - ``audit``       : Unified single-submission judge (RCA + Patch + Signal Alignment -> L0..L3).
   - ``rank``        : Multi-candidate Layer 2 hard elimination + Bradley-Terry ranking (L3 > L2 > L1).
+  - ``audit-tb``    : Measure testbench adequacy with deterministic RTL mutations.
+  - ``doctor``      : Inspect optional dependencies, EDA tools, and feature readiness.
+  - ``init-task``   : Create a portable counter task and its public fixtures.
 
 Exit codes:
   - ``0`` (EXIT_PASS)       : Verified / Passed / Valid leader selected.
@@ -31,15 +34,17 @@ import argparse
 from contextlib import ExitStack
 import hashlib
 import json
+from os.path import commonpath
 from pathlib import Path
 import shutil
 import sys
 from tempfile import TemporaryDirectory
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from .chain_schema import validate_causal_chain
 from .chain_structure import (
+    _parse_syntax_tree,
     build_signal_graph,
     extract_patch_modified_signals,
     has_pyslang,
@@ -47,16 +52,23 @@ from .chain_structure import (
     verify_patch_signal_alignment,
 )
 from .chain_temporal import open_waveform, verify_causal_chain_temporal
+from .doctor import diagnose_environment, format_doctor
+from .filelist import parse_filelist
+from .fsdb_adapter import FsdbSliceWaveformBackend
+from .mutation_audit import _select_mutants, _source_texts, audit_testbench, make_simulation_runner
 from .patch_judge import apply_patch, hashes
 from .provenance import evaluate_bundle
 from .ranker import rank_candidates
 from .reporter import (
     render_audit_html,
     render_audit_markdown,
+    render_mutation_html,
+    render_mutation_markdown,
     render_rank_html,
     render_rank_markdown,
 )
 from .single import judge_single
+from .task_template import write_task_template
 
 
 EXIT_PASS = 0
@@ -81,8 +93,49 @@ def _resolve_path_list(base_dir: Path, raw: Any) -> list[Path]:
     return [_resolve_rel(base_dir, item) for item in items if item is not None]  # type: ignore[misc]
 
 
+def _add_filelists(cfg: dict[str, Any], lists: Sequence[Path]) -> None:
+    for path in lists:
+        parsed = parse_filelist(path)
+        for key, values in parsed.items():
+            cfg[key].extend(values)
+    if cfg["filelists"]:
+        for key in ("rtl", "include_dirs", "defines", "filelists"):
+            values = cfg[key]
+            if key in {"rtl", "include_dirs"}:
+                values = [path.resolve() for path in values]
+            cfg[key] = list(dict.fromkeys(values))
+        for path in cfg["rtl"]:
+            if not path.is_file():
+                raise ValueError(f"RTL source not found: {path}")
+        for path in cfg["include_dirs"]:
+            if not path.is_dir():
+                raise ValueError(f"Include directory not found: {path}")
+
+
+def _filelist_patch_root(cfg: dict[str, Any]) -> None:
+    if cfg.get("filelists") and cfg["rtl"] and cfg["rtl_dir"] is None:
+        try:
+            cfg["rtl_dir"] = Path(commonpath([p.parent for p in cfg["rtl"]]))
+            cfg["inferred_rtl_dir"] = True
+        except ValueError:
+            # Sources on separate drives are still usable for RCA.
+            pass
+
+
+def _default_allowed_rtl(cfg: dict[str, Any]) -> list[str]:
+    root = cfg["rtl_dir"]
+    return [
+        p.relative_to(root).as_posix() if cfg["filelists"] and root and p.is_relative_to(root) else p.name
+        for p in cfg["rtl"]
+    ]
+
+
 def load_task_config(path: str | Path) -> dict[str, Any]:
     """Load a portable ``task.json`` configuration and resolve relative paths."""
+    return _load_task_config(path, fill_defaults=True)
+
+
+def _load_task_config(path: str | Path, *, fill_defaults: bool) -> dict[str, Any]:
     cfg_path = Path(path).resolve()
     if not cfg_path.is_file():
         raise FileNotFoundError(f"Task config not found: {cfg_path}")
@@ -119,14 +172,19 @@ def load_task_config(path: str | Path) -> dict[str, Any]:
     allowed_rtl = list(raw.get("allowed_rtl") or [])
     if not allowed_rtl and spec_obj and spec_obj.get("allowed_rtl"):
         allowed_rtl = list(spec_obj["allowed_rtl"])
-    if not allowed_rtl and rtl_files:
-        allowed_rtl = [f.name for f in rtl_files]
+    list_entries = raw.get("filelist")
+    if list_entries is not None and not (
+        isinstance(list_entries, str) and list_entries
+        or isinstance(list_entries, list) and all(isinstance(item, str) and item for item in list_entries)
+    ):
+        raise ValueError("task.json filelist must be a path or a list of paths")
 
-    return {
+    cfg = {
         "task_id": str(raw.get("task_id") or cfg_path.stem),
         "base_dir": base,
         "rtl_dir": rtl_dir,
         "rtl": rtl_files,
+        "filelists": [],
         "include_dirs": include_dirs,
         "defines": list(raw.get("defines") or []),
         "allowed_rtl": allowed_rtl,
@@ -138,6 +196,12 @@ def load_task_config(path: str | Path) -> dict[str, Any]:
         "simulator": str(raw.get("simulator") or "verilator"),
         "tool_root": _resolve_rel(base, raw.get("tool_root")),
     }
+    _add_filelists(cfg, _resolve_path_list(base, list_entries))
+    if fill_defaults:
+        _filelist_patch_root(cfg)
+        if not cfg["allowed_rtl"]:
+            cfg["allowed_rtl"] = _default_allowed_rtl(cfg)
+    return cfg
 
 
 def _write_optional_outputs(
@@ -156,12 +220,14 @@ def _write_optional_outputs(
     if report_md:
         p = Path(report_md)
         p.parent.mkdir(parents=True, exist_ok=True)
-        md = render_rank_markdown(payload, title=title) if kind == "rank" else render_audit_markdown(payload, title=title)
+        renderer = {"rank": render_rank_markdown, "mutation": render_mutation_markdown}.get(kind, render_audit_markdown)
+        md = renderer(payload, title=title)
         p.write_text(md, encoding="utf-8")
     if report_html:
         p = Path(report_html)
         p.parent.mkdir(parents=True, exist_ok=True)
-        doc = render_rank_html(payload, title=title) if kind == "rank" else render_audit_html(payload, title=title)
+        renderer = {"rank": render_rank_html, "mutation": render_mutation_html}.get(kind, render_audit_html)
+        doc = renderer(payload, title=title)
         p.write_text(doc, encoding="utf-8")
 
 
@@ -207,6 +273,7 @@ def _merge_task_and_args(args: argparse.Namespace) -> dict[str, Any]:
         "task_id": getattr(args, "task_id", None) or "cli-task",
         "rtl_dir": None,
         "rtl": [],
+        "filelists": [],
         "include_dirs": [],
         "defines": [],
         "allowed_rtl": [],
@@ -219,7 +286,9 @@ def _merge_task_and_args(args: argparse.Namespace) -> dict[str, Any]:
         "tool_root": None,
     }
     if getattr(args, "task", None):
-        cfg.update(load_task_config(args.task))
+        cfg.update(_load_task_config(args.task, fill_defaults=False))
+        if not (cfg["filelists"] or getattr(args, "filelist", None)) and not cfg["allowed_rtl"]:
+            cfg["allowed_rtl"] = [p.name for p in cfg["rtl"]]
     if getattr(args, "task_id", None):
         cfg["task_id"] = args.task_id
     if getattr(args, "rtl_dir", None):
@@ -228,12 +297,18 @@ def _merge_task_and_args(args: argparse.Namespace) -> dict[str, Any]:
         if rdir not in cfg["include_dirs"]:
             cfg["include_dirs"].append(rdir)
     if getattr(args, "rtl", None):
-        cfg["rtl"] = [Path(p).resolve() for p in args.rtl]
+        explicit_rtl = [Path(p).resolve() for p in args.rtl]
+        if cfg["filelists"] or getattr(args, "filelist", None):
+            cfg["rtl"].extend(explicit_rtl)
+        else:
+            cfg["rtl"] = explicit_rtl
     if getattr(args, "include_dir", None):
         for inc in args.include_dir:
             p = Path(inc).resolve()
             if p not in cfg["include_dirs"]:
                 cfg["include_dirs"].append(p)
+    _add_filelists(cfg, [Path(p) for p in getattr(args, "filelist", None) or ()])
+    _filelist_patch_root(cfg)
     if getattr(args, "allowed", None):
         cfg["allowed_rtl"] = list(args.allowed)
     if getattr(args, "waveform", None):
@@ -251,6 +326,18 @@ def _merge_task_and_args(args: argparse.Namespace) -> dict[str, Any]:
     if getattr(args, "tool_root", None):
         cfg["tool_root"] = Path(args.tool_root).resolve()
 
+    cfg["fsdb_index"] = getattr(args, "fsdb_index", None)
+    cfg["ref_fsdb_index"] = getattr(args, "ref_fsdb_index", None)
+    reader = getattr(args, "fsdb_reader", None)
+    cfg["fsdb_reader"] = [reader, *args.fsdb_reader_arg] if reader else []
+    cfg["fsdb_timeout"] = getattr(args, "fsdb_timeout", 10.0)
+    if (cfg["fsdb_index"] and cfg["waveform"]) or (cfg["ref_fsdb_index"] and cfg["ref_waveform"]):
+        raise ValueError("Use either direct waveforms or an FSDB index per trace")
+    if (cfg["fsdb_index"] or cfg["ref_fsdb_index"]) and not reader:
+        raise RuntimeError("FSDB replay requires an explicitly configured --fsdb-reader")
+    if not (cfg["waveform"] or cfg["fsdb_index"]) and cfg["ref_fsdb_index"]:
+        raise ValueError("A faulty trace is required alongside the reference FSDB index")
+
     if not cfg["rtl"] and cfg["rtl_dir"] is not None:
         if cfg["spec"] and cfg["spec"].get("rtl"):
             cfg["rtl"] = [(cfg["rtl_dir"] / f).resolve() for f in cfg["spec"]["rtl"]]
@@ -261,7 +348,7 @@ def _merge_task_and_args(args: argparse.Namespace) -> dict[str, Any]:
     if not cfg["allowed_rtl"] and cfg["spec"] and cfg["spec"].get("allowed_rtl"):
         cfg["allowed_rtl"] = list(cfg["spec"]["allowed_rtl"])
     if not cfg["allowed_rtl"] and cfg["rtl"]:
-        cfg["allowed_rtl"] = [p.name for p in cfg["rtl"]]
+        cfg["allowed_rtl"] = _default_allowed_rtl(cfg) if cfg["filelists"] else [p.name for p in cfg["rtl"]]
     return cfg
 
 
@@ -403,14 +490,23 @@ def _evaluate_rca(
     # Engine 2: Dynamic waveform replay when waveform(s) supplied
     wave_paths = cfg.get("waveform") or []
     ref_paths = cfg.get("ref_waveform") or []
-    if wave_paths:
+    wave_index, ref_index = cfg.get("fsdb_index"), cfg.get("ref_fsdb_index")
+    if wave_paths or wave_index:
         with ExitStack() as stack:
-            w_backend = stack.enter_context(open_waveform(wave_paths if len(wave_paths) > 1 else wave_paths[0]))
-            ref_backend = (
-                stack.enter_context(open_waveform(ref_paths if len(ref_paths) > 1 else ref_paths[0]))
-                if ref_paths
-                else None
-            )
+            def open_trace(paths, index):
+                if isinstance(index, FsdbSliceWaveformBackend):
+                    backend = index
+                elif index:
+                    backend = FsdbSliceWaveformBackend.from_manifest(
+                        index, reader_command=cfg["fsdb_reader"], timeout=cfg["fsdb_timeout"])
+                elif paths:
+                    backend = open_waveform(paths)
+                else:
+                    return None
+                return stack.enter_context(backend)
+
+            w_backend = open_trace(wave_paths, wave_index)
+            ref_backend = open_trace(ref_paths, ref_index)
             ct = verify_causal_chain_temporal(w_backend, validated_chain, ref_backend=ref_backend)
         clean_ct = _sanitize_temporal(ct)
         if ct["status"] == "SUPPORTED":
@@ -456,6 +552,8 @@ def _evaluate_patch(
     validated_chain: dict[str, Any] | None = None,
     work_out: Path | None = None,
     yosys_skip: bool = False,
+    require_valid_syntax: bool = False,
+    source_policy: Callable[[str, str], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Run AST+text anti-cheat guard, optional signal alignment, and optional simulation."""
     if patch_path is None:
@@ -478,17 +576,42 @@ def _evaluate_patch(
 
     with TemporaryDirectory(prefix="cj_cli_guard_") as tmp:
         stage = Path(tmp) / "work"
-        shutil.copytree(rtl_dir, stage)
+        if cfg.get("inferred_rtl_dir"):
+            for source in cfg["rtl"]:
+                target = stage / source.relative_to(rtl_dir)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, target)
+        else:
+            shutil.copytree(rtl_dir, stage)
         log_path = Path(tmp) / "patch.log"
-        err = apply_patch(stage, patch_path, allowed, log_path)
+        err = apply_patch(
+            stage, patch_path, allowed, log_path, _source_policy=source_policy,
+            _include_dirs=cfg.get("include_dirs") or (), _defines=cfg.get("defines") or (),
+        )
         if err is not None:
-            log_text = log_path.read_text(encoding="utf-8", errors="replace").strip()
+            log_text = log_path.read_text(encoding="utf-8", errors="replace").strip() if log_path.is_file() else ""
             issues = [line.strip() for line in log_text.splitlines() if line.strip()][:10]
             return (
                 {"status": "BLOCKED", "error": err, "issues": issues},
                 {"status": "FAIL", "reason": err},
                 {"status": "NOT_PROVIDED"},
             )
+
+        if require_valid_syntax:
+            for rel in sorted(allowed):
+                path = stage / rel
+                if not path.is_file():
+                    continue
+                tree, _ = _parse_syntax_tree(
+                    path.read_text(encoding="utf-8-sig"), name=rel,
+                    include_dirs=cfg.get("include_dirs") or (), defines=cfg.get("defines") or (),
+                )
+                if any(diag.isError() for diag in tree.diagnostics):
+                    return (
+                        {"status": "BLOCKED", "error": "RTL_SYNTAX_ERROR", "source": rel},
+                        {"status": "FAIL", "reason": "RTL_SYNTAX_ERROR"},
+                        signal_alignment,
+                    )
 
         patch_guard: dict[str, Any] = {"status": "PASSED"}
         if validated_chain is not None and has_pyslang():
@@ -575,6 +698,8 @@ def _compute_unified_verdict(
         cons = {"status": "CONSISTENT", "reason": signal_alignment.get("reason") or "PATCH_AND_RCA_ALIGNED"}
     elif patch_ok and rca_bad:
         cons = {"status": "CONFLICT", "reason": "PASSING_PATCH_WITH_CONTRADICTED_RCA"}
+    elif patch_ok and (rca_verdict.get("chain_structure") or {}).get("status") == "UNVERIFIED_STRUCTURE":
+        cons = {"status": "UNVERIFIED", "reason": "INCOMPLETE_VERDICT"}
     elif p_st in {"FAIL", "BLOCKED"} and rca_ok:
         cons = {"status": "CONFLICT", "reason": "FAILING_PATCH_WITH_SUPPORTED_RCA"}
     else:
@@ -819,16 +944,86 @@ def _cmd_rank(args: argparse.Namespace) -> int:
     return EXIT_PASS if ranked.get("leader") else EXIT_REJECT
 
 
+def _cmd_audit_tb(args: argparse.Namespace) -> int:
+    cfg = _merge_task_and_args(args)
+    spec = cfg["spec"] or {}
+    base = cfg["rtl_dir"] or (cfg["case_dir"] / "public" if cfg["case_dir"] else cfg.get("base_dir"))
+    rtl = cfg["rtl"]
+    if not rtl and base:
+        rtl = [(base / name).resolve() for name in spec.get("rtl", ())]
+    if not rtl:
+        raise ValueError("audit-tb requires RTL files")
+    tb = [Path(name).resolve() for name in args.testbench or ()]
+    if not args.dry_run_mutants and not tb and spec.get("testbench"):
+        if base is None:
+            raise ValueError("A testbench base directory is required")
+        tb = [(base / path).resolve() for path in spec["testbench"]]
+    paths = list(dict.fromkeys([*rtl, *tb]))
+    names = {path: path.relative_to(base).as_posix() if base and path.is_relative_to(base) else path.name
+             for path in paths}
+    sources = _source_texts([(names[path], path.read_text(encoding="utf-8-sig")) for path in paths])
+    targets = [names[path] for path in rtl if path not in tb]
+    if not 0 <= args.min_kill_rate <= 1:
+        raise ValueError("min_kill_rate must be between 0 and 1")
+    if args.dry_run_mutants and args.keep_logs is not None:
+        raise ValueError("--keep-logs requires a simulator-backed audit")
+    preprocessor = {"include_dirs": cfg["include_dirs"], "defines": cfg["defines"]}
+    if args.dry_run_mutants:
+        result = {"status": "PREVIEW", "mutants": _select_mutants(sources, targets, args.max_mutants, **preprocessor)}
+        code = EXIT_PASS
+    else:
+        if not tb:
+            raise ValueError("Simulation requires --testbench or a task spec with testbench files")
+        runner = make_simulation_runner(
+            sources=list(sources), includes=[".", *cfg["include_dirs"]], defines=cfg["defines"],
+            keep_logs=args.keep_logs,
+            top=args.top or spec.get("tb_top"), simulator=cfg["simulator"], tool_root=cfg["tool_root"],
+        )
+        result = audit_testbench(sources, runner, target_files=targets,
+                                 max_mutants=args.max_mutants, min_kill_rate=args.min_kill_rate, **preprocessor)
+        code = {"PASS": EXIT_PASS, "INSUFFICIENT_EVIDENCE": EXIT_INVALID}.get(result["status"], EXIT_REJECT)
+    _write_optional_outputs(result, out_json=args.out_json, report_md=args.report_md,
+                            report_html=args.report_html, kind="mutation")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return code
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    report = diagnose_environment(tool_root=args.tool_root, fsdb_reader=args.fsdb_reader)
+    print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else format_doctor(report))
+    if not report["environment"]["python_supported"]:
+        return EXIT_TOOL_ERROR
+    if args.strict and (not report["dependencies"]["pyslang"]["available"]
+                        or not any(report["simulators"].values())):
+        return EXIT_TOOL_ERROR
+    return EXIT_PASS
+
+
+def _cmd_init_task(args: argparse.Namespace) -> int:
+    path = write_task_template(args.target_dir)
+    print(f"Created task in {path}")
+    return EXIT_PASS
+
+
 def _add_common_task_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--task", help="Path to portable task.json configuration")
     sp.add_argument("--task-id", help="Override task identifier shown in reports")
     sp.add_argument("--candidate-id", help="Candidate identifier for output JSON / ranking")
     sp.add_argument("--rtl-dir", help="Directory containing RTL source files")
     sp.add_argument("--rtl", nargs="+", help="Explicit RTL source file path(s)")
+    sp.add_argument("-f", "--filelist", action="append", help="RTL compiler file list (repeatable)")
     sp.add_argument("-I", "--include-dir", action="append", help="Preprocessor include directory (repeatable)")
     sp.add_argument("--out-json", help="Write full JSON verdict (including ranker_candidate) to path")
     sp.add_argument("--report-md", help="Write deterministic Markdown audit report to path")
     sp.add_argument("--report-html", help="Write offline single-file HTML audit report to path")
+
+
+def _add_fsdb_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--fsdb-index", help="JSON index of faulty FSDB slices")
+    parser.add_argument("--ref-fsdb-index", help="JSON index of reference FSDB slices")
+    parser.add_argument("--fsdb-reader", help="Executable for the FSDB JSON reader adapter")
+    parser.add_argument("--fsdb-reader-arg", action="append", default=[], help="Repeatable reader argument")
+    parser.add_argument("--fsdb-timeout", type=float, default=10.0, help="Timeout per reader call in seconds")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -841,6 +1036,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 1. verify-rca
     p_rca = sub.add_parser("verify-rca", help="Verify a v2 causal_chain RCA report (Engine 1 AST + Engine 2 Waveform)")
     _add_common_task_args(p_rca)
+    _add_fsdb_args(p_rca)
     p_rca.add_argument("--answer", help="Path to v2 answer.json containing causal_chain")
     p_rca.add_argument("--bundle", help="Path to sealed Layer-1 RCA bundle directory")
     p_rca.add_argument("--waveform", nargs="+", help="Faulty waveform file(s) (.vcd / .fst / split slices)")
@@ -865,6 +1061,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 3. audit
     p_audit = sub.add_parser("audit", help="Unified single-submission judge (RCA + Patch + Signal Alignment -> L0..L3)")
     _add_common_task_args(p_audit)
+    _add_fsdb_args(p_audit)
     p_audit.add_argument("--answer", help="Path to v2 answer.json containing causal_chain")
     p_audit.add_argument("--bundle", help="Path to sealed Layer-1 RCA bundle directory")
     p_audit.add_argument("--patch", help="Path to unified diff RTL patch file")
@@ -889,6 +1086,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_rank.add_argument("--report-md", help="Write deterministic Markdown ranking report to path")
     p_rank.add_argument("--report-html", help="Write offline single-file HTML ranking report to path")
     p_rank.set_defaults(func=_cmd_rank)
+
+    p_tb = sub.add_parser("audit-tb", help="Audit RTL testbench adequacy with single-site mutations")
+    _add_common_task_args(p_tb)
+    p_tb.add_argument("--max-mutants", type=int, default=12)
+    p_tb.add_argument("--min-kill-rate", type=float, default=0.8)
+    p_tb.add_argument("--dry-run-mutants", action="store_true", help="List mutations without running a simulator")
+    p_tb.add_argument("--testbench", nargs="+", help="Trusted testbench sources for simulation")
+    p_tb.add_argument("--simulator", choices=["verilator", "icarus"], help="RTL simulator backend")
+    p_tb.add_argument("--tool-root", help="EDA toolchain directory")
+    p_tb.add_argument("--top", help="Testbench top module")
+    p_tb.add_argument("--keep-logs", type=Path, help="New directory for raw simulation logs")
+    p_tb.set_defaults(func=_cmd_audit_tb)
+
+    p_doctor = sub.add_parser("doctor", help="Inspect Python dependencies and local EDA tools")
+    p_doctor.add_argument("--json", action="store_true", help="Emit JSON instead of the feature table")
+    p_doctor.add_argument("--tool-root", help="EDA toolchain directory")
+    p_doctor.add_argument("--fsdb-reader", help="Optional FSDB reader executable")
+    p_doctor.add_argument("--strict", action="store_true", help="Require pyslang and at least one simulation toolchain")
+    p_doctor.set_defaults(func=_cmd_doctor)
+
+    p_init = sub.add_parser("init-task", help="Create a portable counter task in a new or empty directory")
+    p_init.add_argument("target_dir", type=Path)
+    p_init.set_defaults(func=_cmd_init_task)
 
     return parser
 

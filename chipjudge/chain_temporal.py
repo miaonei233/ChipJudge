@@ -357,20 +357,9 @@ class FstWaveformBackend(WaveformBackend):
         else:
             self._tmp_holder = TemporaryDirectory(prefix="chipjudge_fst_")
             tmp_str = self._tmp_holder.name
-        # pylibfst's C backend calls GetTempFileName using TMP/TEMP on Windows.
-        prev_tmp, prev_temp = os.environ.get("TMP"), os.environ.get("TEMP")
-        os.environ["TMP"] = tmp_str
-        os.environ["TEMP"] = tmp_str
-        try:
-            self._ctx = pylibfst.lib.fstReaderOpen(str(self.path).encode("utf-8"))
-        finally:
-            if prev_tmp is not None:
-                os.environ["TMP"] = prev_tmp
-            if prev_temp is not None:
-                os.environ["TEMP"] = prev_temp
-        if self._ctx == pylibfst.ffi.NULL:
-            self.close()
-            raise OSError(f"Failed to open FST waveform: {self.path}")
+        self._scratch = tmp_str
+        self._last_point: int | None = None
+        self._ctx = self._open_reader()
 
         exp = int(pylibfst.lib.fstReaderGetTimescale(self._ctx))
         # timescale is 10^exp seconds -> in ns it is 10^(exp + 9)
@@ -381,6 +370,23 @@ class FstWaveformBackend(WaveformBackend):
         self._path_to_handle: dict[str, int] = {
             _canonical_path(name): int(handle) for name, handle in raw_sigs.items()
         }
+
+    def _open_reader(self) -> Any:
+        # The native backend uses these variables for scratch files on Windows.
+        previous = {key: os.environ.get(key) for key in ("TMP", "TEMP")}
+        os.environ.update(dict.fromkeys(previous, self._scratch))
+        try:
+            handle = pylibfst.lib.fstReaderOpen(str(self.path).encode("utf-8"))
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        if handle == pylibfst.ffi.NULL:
+            self.close()
+            raise OSError(f"Failed to open FST waveform: {self.path}")
+        return handle
 
     def close(self) -> None:
         ctx = getattr(self, "_ctx", None)
@@ -411,6 +417,13 @@ class FstWaveformBackend(WaveformBackend):
         if bounds is not None and (t < bounds[0] or t > bounds[1]):
             return None
         raw_t = int(t / self._unit_ns)
+        if self._last_point is not None and raw_t < self._last_point:
+            # A backward query can leave fstapi's point-lookup cache at the
+            # previous block. Reopen it before replaying an earlier timestamp.
+            pylibfst.lib.fstReaderClose(self._ctx)
+            self._ctx = pylibfst.ffi.NULL
+            self._ctx = self._open_reader()
+        self._last_point = raw_t
         buf = pylibfst.ffi.new("char[]", 1024)
         res = pylibfst.lib.fstReaderGetValueFromHandleAtTime(self._ctx, raw_t, handle, buf)
         if res == pylibfst.ffi.NULL:
@@ -789,6 +802,34 @@ def verify_causal_chain_temporal(
                     "hop_results": hop_results,
                 }
             hop_rec["to_replayed"] = {"path": wpath, "time_ns": float(tt), "observed": obs}
+
+        if edge_kind == "sequential" and "from_replayed" in hop_rec and "to_replayed" in hop_rec:
+            from_value = hop_rec["from_replayed"]["observed"].lower()
+            to_replayed = hop_rec["to_replayed"]
+            to_value = to_replayed["observed"].lower()
+            to_unknown = to_value.count("x") + to_value.count("z")
+            if to_unknown and ("x" in from_value or "z" in from_value):
+                to_before = backend.value_at(to_replayed["path"], ft)
+                if to_before is None:
+                    return {
+                        "status": "INSUFFICIENT_EVIDENCE",
+                        "reason": "HOP_TIME_OUT_OF_WAVEFORM_BOUNDS",
+                        "detail": f"hop[{idx}] destination has no baseline at {ft}ns",
+                        "failed_hop_index": idx,
+                        "replayed_points": replayed_points,
+                        "hop_results": hop_results,
+                    }
+                before = to_before.lower()
+                if before.count("x") + before.count("z") >= to_unknown:
+                    return {
+                        "status": "CONTRADICTED",
+                        "reason": "PREEXISTING_X_NOT_CAUSED_BY_HOP",
+                        "detail": f"hop[{idx}] destination already had at least as many unknown bits at {ft}ns",
+                        "failed_hop_index": idx,
+                        "replayed_points": replayed_points,
+                        "hop_results": hop_results,
+                    }
+                hop_rec["x_propagation_verified"] = True
 
         hop_results.append(hop_rec)
         if tt is not None:

@@ -4,15 +4,33 @@
 
 Use ChipJudge as the grading and causal-evidence audit layer on top of HWE-Bench, CirFix, or your team's internal RTL regression suite. Keep your existing task corpus and point ChipJudge at its RTL, waveforms, and regression fixtures through a portable `task.json`.
 
-[![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-informational.svg)](pyproject.toml)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[Version 0.3.0](pyproject.toml) · Python 3.10+ · [MIT License](LICENSE)
 
 **English** | [简体中文](README_zh.md)
 
 ---
 
-## Quickstart (Five-Minute Offline Demo)
+## v0.3.0
+
+[Start a local task](#start-a-local-task) · [Connect an RTL repository with VCD or FST](#read-only-workspace-with-vcd-or-fst) · [Connect a Verdi FSDB reader](#synopsys-verdi-fsdb)
+
+### Start a local task
+
+Run `chipjudge doctor` to see detected tools and the feature matrix. Use `--json` for scripts or `--strict` to require pyslang and at least one discovered simulation toolchain. Discovery checks executable availability and configuration.
+
+```sh
+python -m pip install -e ".[ast]"
+chipjudge doctor --json
+chipjudge init-task counter-task
+cd counter-task
+chipjudge verify-rca --task task.json --answer answer.json
+chipjudge audit --task task.json --answer answer.json --patch fix.patch --guard-only
+chipjudge audit-tb --task task.json --dry-run-mutants
+```
+
+Add the `fst` extra for native FST replay. The generated task includes strong and weak simulator testbenches. With Icarus available, run `chipjudge audit-tb --task task.json --simulator icarus --keep-logs counter-logs` from the task directory. Use a new log directory. The summary includes short, path-redacted failure excerpts and exit `4` identifies simulator tool or environment failures.
+
+### Quickstart (Five-Minute Offline Demo)
 
 With Python 3.10+ and Git on `PATH`, install ChipJudge with its AST frontend and run the offline demo from the repository root (no LLM or RTL simulator required):
 
@@ -22,6 +40,146 @@ python -B -X utf8 examples/demo_05_v2_cli_audit.py --output-dir demo-reports
 ```
 
 The demo creates a small clocked circuit, synthetic faulty and reference VCD traces, and a valid patch in a temporary directory. Its three audits produce `L3_CAUSALLY_PROVEN` (exit `0`), `L0_REJECTED` for a late timestamp (exit `2`), and `L1_OBSERVATION_ONLY` (exit `3`). `rank` selects `correct` (exit `0`). Open `demo-reports/ranking.html` for the comparison or `audit_*.html` for individual decisions (Markdown versions are generated alongside).
+
+### RTL compiler file lists
+
+Use `-f` with `verify-rca`, `judge-patch`, `audit`, or `audit-tb`. Repeat the option for additional lists. A task can also specify a path or an array of paths in `"filelist"`, relative to its `task.json`.
+
+```text
+# filelist.f
++incdir+rtl/include+vendor/include
++define+SYNTHESIS
+-f vendor/cores.f
+"rtl/counter.sv"
+```
+
+```bash
+chipjudge verify-rca -f filelist.f --answer answer.json --waveform traces/fault.fst --ref-waveform traces/reference.fst
+chipjudge audit --task task.json -f filelist.f --answer answer.json --patch fix.patch --guard-only
+```
+
+Each list resolves paths relative to itself. ChipJudge merges RTL, include directories and defines in first-use order. It accepts `-I`, `-D`, comments and quotes for paths containing spaces. Only `-sv` and `--sv` are ignored. Unknown flags, missing paths and include cycles produce exit code 3.
+
+### Testbench mutation audit
+
+Run an AST-only preview against a public RTL file.
+
+```shell
+python -m chipjudge audit-tb --rtl dut.sv --max-mutants 12 --dry-run-mutants --out-json mutants.json
+```
+
+Use `--rtl-dir` to discover RTL files or `--task` to use the files in a task configuration. For a simulator-backed audit, supply a trusted testbench with `--testbench tb.sv` or the task's `spec.testbench`. Use `--simulator icarus` or `--simulator verilator` and set `--top` when needed. A runtime exit failure kills a mutant. Compile errors are excluded from the kill-rate denominator and timeouts count toward the denominator without counting as kills. The baseline must pass. Set `--min-kill-rate` to choose the threshold and use `--report-md` and `--report-html` for offline reports.
+
+For RTL that uses headers or compiler defines, run `chipjudge audit-tb -f filelist.f --dry-run-mutants`. The Python mutation APIs accept `include_dirs` and `defines` as keyword arguments. Workspace mutation previews accept matching arrays, with include directories relative to the workspace. Mutation sites remain in the target source, outside headers and macro expansions.
+
+[Demo 06](examples/demo_06_tb_mutation_audit.py) compares a truth-table runner with a runner that always passes. It generates four reports with no simulator.
+
+```shell
+python -B -X utf8 examples/demo_06_tb_mutation_audit.py --output-dir demo-reports
+```
+
+### Structural and waveform backends
+
+Custom AST frontends can implement `StructuralBackend.build_graph()`. `build_signal_graph()` uses `SlangStructuralBackend` by default. `FsdbSliceWaveformBackend` uses a local reader you configure and an array of FSDB slices. Paths in an index are relative to the index file. Slices may have gaps or share an endpoint, which belongs to the later slice.
+
+```json
+[
+  {"path": "slice_001.fsdb", "t_start_ns": 0, "t_end_ns": 1000},
+  {"path": "slice_002.fsdb", "t_start_ns": 1000, "t_end_ns": 2500}
+]
+```
+
+Wire a reader adapter, such as a wrapper around Verdi `fsdbreport`, to `verify-rca` or `audit` with `--fsdb-index slices.json --fsdb-reader fsdb-json-reader`. Use `--ref-fsdb-index` for a reference trace and repeat `--fsdb-reader-arg` for reader arguments. A reader receives a JSON object on stdin with `operation` and `path`. For `signals`, emit an array of fully qualified names. For `value_at`, read `signal` and `time_ns` and emit a four-state bit string or `null`. For `transitions`, read `signal`, `start_ns` and `end_ns` and emit ordered `[time_ns, value]` pairs within the window. Include the value at the window start when available. Request times are decimal nanosecond strings. A reader failure or timeout exits with code `4`. Use the [Verdi reader template](examples/fsdb_verdi_reader_template.py) to bridge a local `fsdbreport` installation. Configure catalog entries with repeated `--signal` arguments and pass the template to the backend with `--fsdb-reader python --fsdb-reader-arg examples/fsdb_verdi_reader_template.py` plus the reader arguments. Confirm that your Verdi version emits the window's starting sample and the expected time unit. Run `python examples/fsdb_verdi_reader_template.py --self-test` to verify the bundled CSV parser offline. See the [adapter implementation](chipjudge/fsdb_adapter.py).
+
+### MCP over stdio
+
+With the AST extra installed, register the local `chipjudge-mcp` executable in your MCP client.
+
+```json
+{
+  "mcpServers": {
+    "chipjudge": {"command": "chipjudge-mcp", "args": []}
+  }
+}
+```
+
+The server offers RCA verification, static patch guarding, joint public auditing, ranking and mutation preview. Submit RTL text as a map of relative filenames to contents in `rtl_sources`, plus the tool's `causal_chain`, unified `patch` or optional `waveform_vcd` text as needed. Mutation preview takes `source_text`, and ranking takes a `candidates` array. In inline mode, tools accept self-contained Verilog macros and directives. External source directives such as `` `include `` are rejected. Patch guarding uses Git in a temporary workspace. See the [MCP tool schemas](chipjudge/mcp_server.py).
+
+#### Read-only workspace with VCD or FST
+
+Install `chipjudge[ast,fst]` for native FST replay, or `chipjudge[ast]` for VCD. Use this configuration when the MCP client starts in the directory containing the chip repository `chip_repo`. For other layouts, set `--workspace` to your checkout directory. The equivalent terminal command is `chipjudge-mcp --workspace chip_repo`.
+
+```json
+{
+  "mcpServers": {
+    "chipjudge": {
+      "command": "chipjudge-mcp",
+      "args": ["--workspace", "chip_repo"]
+    }
+  }
+}
+```
+
+Put the [compiler file list](#rtl-compiler-file-lists) at `chip_repo/filelist.f`. Use these arguments for `chipjudge_verify_rca`, replacing the paths, signal names, source anchor and timestamps with values from your task. Use `.vcd` paths in the same fields for VCD replay.
+
+```json
+{
+  "filelist": "filelist.f",
+  "waveform_paths": ["traces/fault.fst"],
+  "ref_waveform_paths": ["traces/reference.fst"],
+  "causal_chain": {
+    "faulty_driver": {"source": "rtl/counter.sv", "module": "counter", "line_start": 3, "line_end": 3, "driven_signal": "cnt"},
+    "hops": [
+      {"from_signal": "rst_n", "from_time_ns": 25, "from_value": 1,
+       "to_signal": "cnt", "to_time_ns": 30, "to_value": 5, "edge_kind": "sequential"}
+    ],
+    "violation": {"signal": "cnt", "time_ns": 30, "actual": 5, "expected": 2}
+  }
+}
+```
+
+You can also provide `rtl_files`, `include_dirs` and `defines` as arrays. For `chipjudge_audit_public`, add `"patch_path": "fix.patch"` or inline `patch` and optionally `"allowed_rtl": ["rtl/counter.sv"]`. The same patch inputs work with `chipjudge_judge_patch_guard`. Use `"source_path": "rtl/counter.sv"` for mutation preview.
+
+Tool paths are relative to the workspace. Resolution checks nested file lists, FSDB slices, literal Verilog includes and symlink targets. Quoted includes search the source directory and configured include directories. Angle-bracket includes use configured include directories. ChipJudge stages RTL, headers and patches in an external temporary directory. Keep the operating system's temporary directory outside the workspace. Patch targets must be selected RTL sources and cannot themselves serve as include headers in the audit.
+
+#### Synopsys Verdi FSDB
+
+Install the AST extra and make Verdi's `fsdbreport` available on PATH. This configuration assumes your MCP client starts in the parent of two checkouts named `ChipJudge` and `chip_repo`. Point the fixed argument at the [Verdi reader template](examples/fsdb_verdi_reader_template.py) and repeat `--fsdb-reader-arg=--signal` with one following argument per signal. Keep the equals sign for arguments that begin with a dash.
+
+```json
+{
+  "mcpServers": {
+    "chipjudge": {
+      "command": "chipjudge-mcp",
+      "args": [
+        "--workspace", "chip_repo",
+        "--fsdb-reader", "python",
+        "--fsdb-reader-arg=ChipJudge/examples/fsdb_verdi_reader_template.py",
+        "--fsdb-reader-arg=--signal",
+        "--fsdb-reader-arg=tb_counter.u_dut.cnt",
+        "--fsdb-timeout", "10.0"
+      ]
+    }
+  }
+}
+```
+
+Replace `waveform_paths` with `"fsdb_index": "traces/fault.json"` and, if available, `ref_waveform_paths` with `"ref_fsdb_index": "traces/reference.json"`. Paths in an index are relative to that index and must stay inside the workspace.
+
+```json
+[
+  {"path": "fault-000.fsdb", "t_start_ns": 0, "t_end_ns": 20},
+  {"path": "fault-001.fsdb", "t_start_ns": 20, "t_end_ns": 40}
+]
+```
+
+Only the server operator configures the executable, fixed arguments and timeout. Use a trusted, read-only reader. The test suite exercises the template with an offline `fsdbreport` stub.
+
+### Patch analysis for production RTL
+
+Patch-to-RCA alignment accounts for changes to enclosing `if` and `case` guards, branch changes and module-scope constants used by assignments or signal widths. Comment and whitespace edits do not count as changed signals.
+
+The whole-file patch guard accepts AST-validated synthesis attributes, string parameter initializers, SVA sequence cycles and clean, expanded register macros. It also recognizes balanced conditional directives and protects assertions in inactive branches. Procedural delays, simulation tasks and ordinary RTL string assignments remain blocked.
 
 ## v2 CLI
 
@@ -126,7 +284,7 @@ ChipJudge's core mechanisms were iteratively validated in a frozen historical ev
 
 ### Independent Cross-Verification Highlight (CP6: `verilog-axis` & `verilog-axi`)
 
-To guard against single-run artifacts or evaluator bias, the CP6 benchmark—built from 5 historical bug-fix commits in [alexforencich/verilog-axis](https://github.com/alexforencich/verilog-axis) (`axis_adapter.v`, `axis_pipeline_fifo.v`, `axis_fifo.v`, `axis_frame_len.v`) and [alexforencich/verilog-axi](https://github.com/alexforencich/verilog-axi) (`axi_ram_wr_if.v`)—was independently re-executed end-to-end on native host EDA toolchains (CPython 3.13 + Icarus Verilog / `cocotb` / `MyHDL` / Yosys) against the sealed SHA-256 manifest:
+To guard against single-run artifacts or evaluator bias, the CP6 benchmark—built from 5 historical bug-fix commits in `alexforencich/verilog-axis` (`axis_adapter.v`, `axis_pipeline_fifo.v`, `axis_fifo.v`, `axis_frame_len.v`) and `alexforencich/verilog-axi` (`axi_ram_wr_if.v`)—was independently re-executed end-to-end on native host EDA toolchains (CPython 3.13 + Icarus Verilog / `cocotb` / `MyHDL` / Yosys) against the sealed SHA-256 manifest:
 
 | Metric | Baseline Run | Independent Re-Run | Consistency |
 | :--- | :---: | :---: | :---: |
@@ -282,7 +440,7 @@ chipjudge/
 
 ### EDA Tool Configuration & Host Execution Boundary (Optional for `sim_runner` & full `judge()`)
 
-Provenance checks, conservative ranking, and unit tests run with **zero EDA tools** (`git` on `PATH` is required for `apply_patch()` and patch-guard tests). To run full dynamic simulation and Yosys synthesis checks via `chipjudge.judge()` or `chipjudge.simulate()`, ensure `iverilog`, `vvp`, and `yosys` are on your `PATH`, or point `CHIPJUDGE_EDA_ROOT` / `OSS_CAD_SUITE` to an [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build) installation.
+Provenance checks, conservative ranking, and unit tests run with **zero EDA tools** (`git` on `PATH` is required for `apply_patch()` and patch-guard tests). To run full dynamic simulation and Yosys synthesis checks via `chipjudge.judge()` or `chipjudge.simulate()`, ensure `iverilog`, `vvp`, and `yosys` are on your `PATH`, or point `CHIPJUDGE_EDA_ROOT` / `OSS_CAD_SUITE` to an OSS CAD Suite installation.
 
 > **Security Boundary:** Local `git`, `iverilog`, `vvp`, and `yosys` subprocesses execute with the caller's host OS privileges and environment (with isolated temporary directories); ChipJudge itself does not provide OS/kernel sandboxing. Always run untrusted RTL or testbenches inside an isolated container or VM.
 
@@ -292,8 +450,8 @@ Provenance checks, conservative ranking, and unit tests run with **zero EDA tool
 
 - [x] **v0.1.0:** Layer 0/1 overlay provenance & `` `ifdef `` macro stack verification, content-fingerprint union-find deduplication, symmetric AB/BA Bradley–Terry conservative ranker, transactional 6-gate anti-cheat patch guard (multi-line comment-aware lexer, `$clog2` allowlist, fresh-trace enforcement), and `abstain` / `minimal_diff` tie policies.
 - [x] **v0.2.0:** Deterministic AST and waveform verification, unified CLI, and offline audit reports.
-- [ ] Additional AST frontend adapters and broader multi-file SystemVerilog macro coverage.
-- [ ] **v0.3:** Pluggable assertion/SVA coverage oracle adapters.
+- [x] **v0.3.0:** Opaque submodule tri-state & X/Z verification, deterministic `audit-tb` mutation auditing, pluggable structural/FSDB backends with Verdi template, native `-f filelist.f`, read-only `chipjudge-mcp --workspace`, `doctor`/`init-task`, and 3-OS GitHub Actions CI.
+- [ ] Additional AST frontend adapters, pluggable SVA coverage oracles, and elaboration-time check tuning.
 - [ ] **v0.4:** Containerized sandbox runner templates (Docker / OCI) for reproducible blind multi-agent RTL benchmark harnesses.
 
 ---
