@@ -28,6 +28,7 @@ from typing import Any
 from .chain_structure import (
     SyntaxKind, _children, _is_assignment_kind, _parse_syntax_tree, has_pyslang,
 )
+from .filelist import is_rtl_header
 from .sim_runner import simulate
 
 
@@ -60,6 +61,8 @@ def generate_rtl_mutants(
     """Select local variants and reparse each with the original preprocessing options."""
     filename = _relative_name(filename)
     _check_limit(max_mutants)
+    if is_rtl_header(filename):
+        return []
     if not has_pyslang():
         raise RuntimeError('RTL mutation generation requires pyslang. Run pip install "chipjudge[ast]".')
     return list(islice(_iter_rtl_mutants(source_text, filename, include_dirs, defines), max_mutants))
@@ -210,7 +213,8 @@ def _select_mutants(
         return []
     if not has_pyslang():
         raise RuntimeError('RTL mutation generation requires pyslang. Run pip install "chipjudge[ast]".')
-    pending = deque(_iter_rtl_mutants(sources[name], name, include_dirs, defines) for name in sorted(names))
+    pending = deque(_iter_rtl_mutants(sources[name], name, include_dirs, defines)
+                    for name in sorted(names) if not is_rtl_header(name))
     mutants = []
     while pending and len(mutants) < limit:
         variants = pending.popleft()
@@ -319,13 +323,14 @@ def make_simulation_runner(
         except FileExistsError as exc:
             raise ValueError("--keep-logs requires a new directory") from exc
     runs = count()
+    units = [_relative_name(name) for name in sources if not is_rtl_header(name)]
 
     def run(workdir: Path) -> dict[str, Any]:
         run_number = next(runs)
         with TemporaryDirectory(prefix="chipjudge-tb-logs-") as directory:
             logs = Path(directory) / "logs"
             try:
-                result = simulate(workdir, logs, sources=[workdir / _relative_name(name) for name in sources], **options)
+                result = simulate(workdir, logs, sources=[workdir / name for name in units], **options)
             finally:
                 if destination is not None and logs.is_dir():
                     saved = destination / ("baseline" if run_number == 0 else f"M{run_number:03d}")

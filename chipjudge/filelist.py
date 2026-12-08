@@ -75,6 +75,11 @@ def _plus_args(word: list[tuple[str, bool]]) -> list[str]:
     return parts
 
 
+def is_rtl_header(path: str | Path) -> bool:
+    """Return whether the path denotes an include-only Verilog source."""
+    return Path(path).suffix.lower() in {".svh", ".vh"}
+
+
 def parse_filelist(
     path: str | Path, *, workspace_root: str | Path | None = None, max_depth: int = 32,
     environment: Mapping[str, str] | None = None,
@@ -82,7 +87,8 @@ def parse_filelist(
     """Read an RTL file list with paths relative to their containing file.
 
     The returned paths are resolved and each list is deduplicated in first-use
-    order. The -y directories contribute files matching +libext+ (default
+    order. Listed .vh/.svh entries remain in rtl for source staging. Use
+    is_rtl_header to omit them from standalone compilation. The -y directories contribute files matching +libext+ (default
     .v and .sv), sorted by filename after explicit sources, including -v.
     The -sv and --sv flags and valid -timescale values are accepted for
     compatibility. Unknown flags raise ValueError. Path operands expand

@@ -639,6 +639,7 @@ def apply_patch(
     _source_policy: Callable[[str, str], None] | None = None,
     _stage_policy: Callable[[Path], None] | None = None,
     _translation_units: Sequence[str] = (),
+    _modified_sites: dict[str, int] | None = None,
     _include_dirs: Sequence[str | Path] = (),
     _defines: Sequence[str] = (),
 ) -> str | None:
@@ -770,8 +771,26 @@ def apply_patch(
                 )
                 return "UNSAFE_RTL_TOKEN"
 
+        sites = {}
+        if _modified_sites is not None:
+            for name in changed_allowed:
+                original = (original_sources[name] if _publish_to is not None
+                            else (work_path / name).read_bytes())
+                replacement = (stage_work / name).read_bytes()
+                # Use the applied diff so context and any hunk offset do not become an anchor.
+                before_lines = original.replace(b"\r\n", b"\n").splitlines(keepends=True)
+                after_lines = replacement.replace(b"\r\n", b"\n").splitlines(keepends=True)
+                if before_lines == after_lines:
+                    continue
+                sites[name] = next(
+                    (line for line, (old, new) in enumerate(zip(before_lines, after_lines), 1) if old != new),
+                    min(len(before_lines), len(after_lines)) + 1,
+                )
+
         if _publish_to is not None:
             stage_work.rename(_publish_to)
+            if _modified_sites is not None:
+                _modified_sites.update(sites)
             return None
 
         backups = {name: (work_path / name).read_bytes() for name in changed_allowed}
@@ -797,6 +816,8 @@ def apply_patch(
                 with suppress(BaseException):
                     tmp_dest.unlink(missing_ok=True)
             raise
+        if _modified_sites is not None:
+            _modified_sites.update(sites)
 
     return None
 

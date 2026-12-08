@@ -51,7 +51,8 @@ _NS_SCALE: dict[str, Decimal] = {
     "ps": Decimal("0.001"),
     "fs": Decimal("0.000001"),
 }
-_SLICE_SUFFIX_RE = re.compile(r"\[\d+(?::\d+)?\]$")
+_SLICE_SUFFIX_RE = re.compile(r"\s*\[\d+(?::\d+)?\]$")
+_REAL_VALUE_RE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?", re.IGNORECASE)
 _VERILOG_LIT_RE = re.compile(r"^(\d+)?'([bBoOdDhH])([0-9a-fA-FxXzZ_]+)$")
 _HEX_TO_BIN: dict[str, str] = {
     "0": "0000", "1": "0001", "2": "0010", "3": "0011",
@@ -79,7 +80,28 @@ def _to_decimal_ns(time_ns: int | float | Decimal) -> Decimal:
 
 
 def _canonical_path(path: str) -> str:
-    return _SLICE_SUFFIX_RE.sub("", path.strip())
+    return _SLICE_SUFFIX_RE.sub("", path.strip()).strip()
+
+
+def waveform_advisory(paths: Sequence[str | Path]) -> dict[str, Any] | None:
+    """Suggest FST for large VCD inputs without opening or converting them."""
+    sizes = []
+    for path in dict.fromkeys(map(Path, paths)):
+        if path.suffix.lower() != ".vcd":
+            continue
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        if size >= 5_000_000:
+            sizes.append(size)
+    if not sizes:
+        return None
+    return {
+        "code": "LARGE_VCD",
+        "size_bytes": sizes,
+        "suggestion": "Convert large VCD traces to FST with vcd2fst for faster replay and lower memory use.",
+    }
 
 
 def normalize_claimed_value(claimed: int | str) -> tuple[str, int | str]:
@@ -151,7 +173,7 @@ class WaveformBackend(ABC):
 
     @abstractmethod
     def value_at(self, path: str, time_ns: int | float | Decimal) -> str | None:
-        """Return the 4-state binary bitstring of ``path`` at ``time_ns`` (or None if unavailable)."""
+        """Return the 4-state value or r-prefixed real sample, or None if unavailable."""
 
     @abstractmethod
     def transitions(
@@ -279,6 +301,11 @@ class VcdWaveformBackend(WaveformBackend):
                     ident = line[1:].strip()
                     if ident in times_map:
                         self._append_change(times_map[ident], vals_map[ident], cur_time, val)
+                elif line[0] in ("r", "R"):
+                    parts = line[1:].split()
+                    if len(parts) == 2 and parts[1] in times_map and _REAL_VALUE_RE.fullmatch(parts[0]):
+                        value, ident = parts
+                        self._append_change(times_map[ident], vals_map[ident], cur_time, "r" + value.lower())
                 elif line[0] in ("b", "B"):
                     parts = line[1:].split()
                     if len(parts) == 2 and parts[1] in times_map:
@@ -370,6 +397,18 @@ class FstWaveformBackend(WaveformBackend):
         self._path_to_handle: dict[str, int] = {
             _canonical_path(name): int(handle) for name, handle in raw_sigs.items()
         }
+        lib = pylibfst.lib
+        real_types = {lib.FST_VT_VCD_REAL, lib.FST_VT_VCD_REALTIME, lib.FST_VT_VCD_REAL_PARAMETER,
+                      lib.FST_VT_SV_SHORTREAL}
+        self._real_handles = set()
+        self._widths = {}
+        lib.fstReaderIterateHierRewind(self._ctx)
+        while (entry := lib.fstReaderIterateHier(self._ctx)) != pylibfst.ffi.NULL:
+            if entry.htyp == lib.FST_HT_VAR:
+                var = entry.u.var
+                self._widths[var.handle] = max(self._widths.get(var.handle, 0), var.length)
+                if var.typ in real_types:
+                    self._real_handles.add(var.handle)
 
     def _open_reader(self) -> Any:
         # The native backend uses these variables for scratch files on Windows.
@@ -424,7 +463,7 @@ class FstWaveformBackend(WaveformBackend):
             self._ctx = pylibfst.ffi.NULL
             self._ctx = self._open_reader()
         self._last_point = raw_t
-        buf = pylibfst.ffi.new("char[]", 1024)
+        buf = pylibfst.ffi.new("char[]", max(1024, self._widths.get(handle, 1) + 1))
         res = pylibfst.lib.fstReaderGetValueFromHandleAtTime(self._ctx, raw_t, handle, buf)
         if res == pylibfst.ffi.NULL:
             return None
@@ -451,10 +490,23 @@ class FstWaveformBackend(WaveformBackend):
             t_ns = Decimal(raw_t) * self._unit_ns
             if s <= t_ns <= e:
                 val = pylibfst.ffi.string(val_ptr).decode("ascii", errors="ignore").lower()
-                if not out or out[-1][1] != val:
+                if handle in self._real_handles:
+                    val = "r" + val
+                if out and out[-1][0] == t_ns:
+                    out[-1] = (t_ns, val)
+                elif not out or out[-1][1] != val:
                     out.append((t_ns, val))
 
         pylibfst.lib.fstReaderIterBlocks(self._ctx, _cb, pylibfst.ffi.NULL, pylibfst.ffi.NULL)
+        first, _ = self.time_bounds_ns()
+        if s <= first <= e and (not out or out[0][0] > first):
+            # fstapi omits constant handles from the transition callback.
+            initial = self.value_at(path, first)
+            if initial is not None:
+                if out and out[0][1] == initial:
+                    out[0] = (first, initial)
+                else:
+                    out.insert(0, (first, initial))
         return out
 
 

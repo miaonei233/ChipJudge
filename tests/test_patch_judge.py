@@ -391,6 +391,20 @@ class PatchGuardTests(unittest.TestCase):
             with self.subTest(statement=statement):
                 self.assertTrue(scan_rtl_diff_safety(before, before.replace("endmodule", statement + "\nendmodule")))
 
+    @unittest.skipUnless(has_pyslang(), "pyslang is required for elaboration task recognition")
+    def test_generate_if_and_case_elaboration_severity_tasks_stay_static(self) -> None:
+        base = "module guard_dut #(parameter DEPTH=2)(input a);\nendmodule\n"
+        for task, args in (("$fatal", '1, "bad depth"'), ("$warning", '"bad depth"'),
+                           ("$info", '"depth %d", DEPTH'), ("$error", '"bad depth"')):
+            elaboration = (f"if (DEPTH < 2) begin : g_bad\n  {task}({args});\nend\n"
+                           f"case (DEPTH)\n  0: {task}({args});\n  default: begin end\nendcase\n")
+            with self.subTest(task=task):
+                self.assertEqual(scan_rtl_diff_safety(base, base.replace("endmodule", elaboration+"endmodule")), [])
+        for invalid in ("initial $fatal(1);", "always @(a) $error(\"bad\");", "always @(a) $stop;",
+                        "always @(a) $finish;", 'if (DEPTH < 2) $warning("%d", $time);'):
+            with self.subTest(invalid=invalid):
+                self.assertTrue(scan_rtl_diff_safety(base, base.replace("endmodule", invalid+"\nendmodule")))
+
     def test_lint_non_regression_rules(self) -> None:
         log = "Warning: Wire dut.q is used but has no driver.\nERROR: Found 1 problems in 'check -assert'.\n"
         baseline = {"exit_code": 1, **lint_diagnostics(log)}

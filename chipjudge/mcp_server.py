@@ -32,7 +32,8 @@ from ._mcp_workspace import (
 )
 from .chain_schema import CAUSAL_CHAIN_SCHEMA, validate_causal_chain
 from .chain_structure import _staged_source_root, has_pyslang
-from .chain_temporal import _resolve_unique_signal, open_waveform
+from .chain_temporal import _resolve_unique_signal, open_waveform, waveform_advisory
+from .filelist import is_rtl_header
 from .cli import _compute_unified_verdict, _evaluate_patch, _evaluate_rca, _extract_ranker_candidates
 from .mutation_audit import generate_rtl_mutants
 from .ranker import rank_candidates
@@ -228,9 +229,9 @@ def _workspace_cfg(args: dict[str, Any], workspace: Workspace, stage: Path) -> d
         sources = {path.relative_to(workspace.root).as_posix(): read_workspace_rtl(path) for path in unique}
     if not sources:
         raise WorkspaceInputError("No RTL sources were provided")
-    rtl = staged.stage_sources(sources)
+    rtl = [path for path in staged.stage_sources(sources) if not is_rtl_header(path)]
     eligible = dict.fromkeys([*sources, *(name for name in sorted(staged.headers)
-                                         if Path(name).suffix.lower() in {".svh", ".vh"})])
+                                         if is_rtl_header(name))])
     allowed = list(eligible)
     if "allowed_rtl" in args:
         allowed = list(dict.fromkeys(workspace.path(name).relative_to(workspace.root).as_posix()
@@ -298,7 +299,9 @@ def _public_audit(name: str, args: dict[str, Any], workspace: Workspace | None) 
         result = _compute_unified_verdict(
             command=name.removeprefix("chipjudge_"), task_id="public", candidate_id="candidate",
             rca_verdict=rca, patch_guard=guard, patch_verdict=patch_verdict, signal_alignment=alignment,
-            raw_answer=answer, bundle_profile=None, validated_chain=chain, schema_error=schema_error, elapsed_s=round(perf_counter() - started, 3),
+            raw_answer=answer, bundle_profile=None, validated_chain=chain, schema_error=schema_error,
+            elapsed_s=round(perf_counter() - started, 3),
+            waveform_paths=[*cfg["waveform"], *cfg.get("ref_waveform", ())],
         )
         return _redact_paths(result, root, workspace.root, Path(gettempdir()).resolve()) if workspace else result
 
@@ -349,22 +352,25 @@ def _inspect_waveform(name: str, args: dict[str, Any], workspace: Workspace) -> 
         if "start_ns" in args and args["start_ns"] > args["end_ns"]:
             raise WorkspaceInputError("start_ns must not exceed end_ns")
 
-    with (workspace.fsdb(args["fsdb_index"]) if "fsdb_index" in args
-          else open_waveform(workspace.waves(paths))) as wave:
+    wave_paths = workspace.waves(paths)
+    advisory = waveform_advisory(wave_paths)
+    hints = {"waveform_advisory": advisory} if advisory is not None else {}
+    with (workspace.fsdb(args["fsdb_index"]) if "fsdb_index" in args else open_waveform(wave_paths)) as wave:
         if not query:
             prefix = args.get("prefix", "")
             keyword = args.get("keyword", "").casefold()
             signals = sorted(p for p in wave.all_signals() if p.startswith(prefix) and keyword in p.casefold())
-            return {"signals": signals[:limit], "total": len(signals), "truncated": len(signals) > limit}
+            return {**hints, "signals": signals[:limit], "total": len(signals), "truncated": len(signals) > limit}
         path, error = _resolve_unique_signal(wave, args["signal"], prefer_dut_wrapper=False)
         if error is not None:
             raise WorkspaceInputError(error)
         if "time_ns" in args:
             point = args["time_ns"]
-            return {"signal": path, "time_ns": point, "value": wave.value_at(path, point)}
+            return {**hints, "signal": path, "time_ns": point, "value": wave.value_at(path, point)}
         start, end = args["start_ns"], args["end_ns"]
         changes = wave.transitions(path, start, end)
         return {
+            **hints,
             "signal": path, "start_ns": start, "end_ns": end,
             "transitions": [{"time_ns": int(t) if t == int(t) else float(t), "value": value}
                             for t, value in changes[:limit]],

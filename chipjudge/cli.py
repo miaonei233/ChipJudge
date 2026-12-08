@@ -53,9 +53,9 @@ from .chain_structure import (
     verify_causal_chain_structure,
     verify_patch_signal_alignment,
 )
-from .chain_temporal import open_waveform, verify_causal_chain_temporal
+from .chain_temporal import open_waveform, verify_causal_chain_temporal, waveform_advisory
 from .doctor import diagnose_environment, format_doctor
-from .filelist import parse_filelist
+from .filelist import is_rtl_header, parse_filelist
 from .fsdb_adapter import FsdbSliceWaveformBackend
 from .mutation_audit import _select_mutants, _source_texts, audit_testbench, make_simulation_runner
 from .patch_judge import _patch_path_verdict, _rebase_include_dirs, apply_patch, hashes
@@ -395,6 +395,7 @@ def _build_synthetic_layer1_profile(
     candidate_id: str,
     raw_answer: dict[str, Any] | None,
     validated_chain: dict[str, Any] | None,
+    patch_anchor: tuple[str, int] | None = None,
 ) -> dict[str, Any]:
     """Construct a minimal Layer-1-compatible profile so CLI audit outputs feed directly into ``rank``."""
     summary_text = (raw_answer or {}).get("root_cause") or f"candidate {candidate_id}"
@@ -404,6 +405,9 @@ def _build_synthetic_layer1_profile(
         fd = validated_chain["faulty_driver"]
         src = fd.get("source") or src
         loc = f"{src}:{fd.get('line_start', 1)}-{fd.get('line_end', 1)}"
+    elif patch_anchor is not None:
+        src, line = patch_anchor
+        loc = f"{src}:{line}"
     fp = f"sha256:{hashlib.sha256(f'{candidate_id}:{loc}:{summary_text}'.encode('utf-8')).hexdigest()[:16]}"
     return {
         "run_id": candidate_id,
@@ -483,7 +487,7 @@ def _evaluate_rca(
             "reason": "PYSLANG_NOT_INSTALLED",
         }, None, validated_chain, None
 
-    rtl_files = cfg.get("rtl") or []
+    rtl_files = [path for path in cfg.get("rtl") or () if not is_rtl_header(path)]
     if not rtl_files:
         return {
             "status": "INVALID_INPUT",
@@ -604,7 +608,9 @@ def _evaluate_patch(
     signal_alignment: dict[str, Any] = {"status": "NOT_PROVIDED"}
     stage_policy = cfg.get("stage_policy")
     include_dirs = cfg.get("include_dirs") or ()
-    translation_units = [path.relative_to(rtl_dir).as_posix() for path in cfg["rtl"]] if stage_policy else []
+    translation_units = ([path.relative_to(rtl_dir).as_posix() for path in cfg["rtl"] if not is_rtl_header(path)]
+                         if stage_policy else [])
+    modified_sites: dict[str, int] | None = {} if validated_chain is None else None
 
     with TemporaryDirectory(prefix="cj_cli_guard_") as tmp:
         stage = Path(tmp) / "work"
@@ -619,7 +625,7 @@ def _evaluate_patch(
         stage_includes = _rebase_include_dirs(include_dirs, rtl_dir, stage) if stage_policy else include_dirs
         err = apply_patch(
             stage, patch_path, allowed, log_path, _source_policy=source_policy,
-            _stage_policy=stage_policy, _translation_units=translation_units,
+            _stage_policy=stage_policy, _translation_units=translation_units, _modified_sites=modified_sites,
             _include_dirs=stage_includes, _defines=cfg.get("defines") or (),
         )
         if err is not None:
@@ -636,6 +642,8 @@ def _evaluate_patch(
 
         if require_valid_syntax:
             for rel in translation_units if stage_policy else sorted(allowed):
+                if is_rtl_header(rel):
+                    continue
                 path = stage / rel
                 if not path.is_file():
                     continue
@@ -652,6 +660,8 @@ def _evaluate_patch(
                     )
 
         patch_guard: dict[str, Any] = {"status": "PASSED"}
+        if modified_sites:
+            patch_guard["modified_sites"] = modified_sites
         if validated_chain is not None and has_pyslang():
             before_pairs: list[tuple[str, str]] = []
             after_pairs: list[tuple[str, str]] = []
@@ -720,6 +730,7 @@ def _compute_unified_verdict(
     validated_chain: dict[str, Any] | None,
     schema_error: str | None,
     elapsed_s: float,
+    waveform_paths: Sequence[str | Path] = (),
 ) -> dict[str, Any]:
     p_st = patch_verdict.get("status", "NOT_PROVIDED")
     r_st = rca_verdict.get("status", "NOT_PROVIDED")
@@ -769,15 +780,20 @@ def _compute_unified_verdict(
         "rca": rca_verdict,
         "rca_patch_consistency": cons,
     }
-    profile = bundle_profile or _build_synthetic_layer1_profile(candidate_id, raw_answer, validated_chain)
     fd = (validated_chain or {}).get("faulty_driver") or {}
-    loc = f"{fd.get('source', 'rtl.sv')}:{fd.get('line_start', 1)}"
+    sites = sorted((patch_guard.get("modified_sites") or {}).items()) if not fd else []
+    patch_anchor = sites[0] if sites else None
+    profile = (bundle_profile if not patch_anchor else None) or _build_synthetic_layer1_profile(
+        candidate_id, raw_answer, validated_chain, patch_anchor,
+    )
+    repair_sites = [f"{path}:{line}" for path, line in sites]
+    loc = repair_sites[0] if repair_sites else f"{fd.get('source', 'rtl.sv')}:{fd.get('line_start', 1)}"
     ranker_candidate = {
         "candidate_id": candidate_id,
         "mechanism": (raw_answer or {}).get("root_cause") or f"{candidate_id}_mechanism",
         "location": loc,
         "repair_direction": f"fix_{fd.get('driven_signal', candidate_id)}",
-        "repair_sites": [loc],
+        "repair_sites": repair_sites or [loc],
         "profile": profile,
         "single_verdict": {
             "evidence_level": level,
@@ -785,7 +801,11 @@ def _compute_unified_verdict(
         },
     }
 
+    if not fd and not repair_sites and command in {"judge-patch", "judge_patch_guard"}:
+        ranker_candidate = None
+    advisory = waveform_advisory(waveform_paths)
     return {
+        **({"waveform_advisory": advisory} if advisory is not None else {}),
         "command": command,
         "task_id": task_id,
         "candidate_id": candidate_id,
@@ -809,6 +829,7 @@ def _cmd_verify_rca(args: argparse.Namespace) -> int:
     cand_id = args.candidate_id or (ans_path.stem if ans_path else (bundle_dir.name if bundle_dir else "rca_candidate"))
     payload = _compute_unified_verdict(
         command="verify-rca",
+        waveform_paths=[*cfg["waveform"], *cfg["ref_waveform"]],
         task_id=cfg["task_id"],
         candidate_id=cand_id,
         rca_verdict=rca_verdict,
@@ -906,6 +927,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     )
     payload = _compute_unified_verdict(
         command="audit",
+        waveform_paths=[*cfg["waveform"], *cfg["ref_waveform"]],
         task_id=cfg["task_id"],
         candidate_id=cand_id,
         rca_verdict=rca_verdict,

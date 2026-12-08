@@ -198,6 +198,33 @@ class FilelistTests(unittest.TestCase):
                          {"status": "UNVERIFIED", "reason": "NO_MODIFIED_SIGNALS_EXTRACTED"})
         self.assertEqual(result["evidence_level"], "L2_CHAIN_VERIFIED")
 
+    def test_headers_stay_in_filelist_but_are_not_mutated_as_translation_units(self):
+        source = "module core(input logic a,b, output logic y); assign y=a&b; endmodule\n"
+        rtl = self.put("rtl/core.sv", source)
+        header = self.put("rtl/helper.svh", source.replace("core", "header"))
+        legacy = self.put("rtl/other.vh", source.replace("core", "other"))
+        listing = self.put("rtl.f", "rtl/helper.svh rtl/other.vh rtl/core.sv")
+        self.assertEqual(parse_filelist(listing)["rtl"], [header, legacy, rtl])
+        preview = self.run_cli("audit-tb", "-f", listing, "--dry-run-mutants", "--max-mutants", 3)
+        self.assertEqual([entry["source"] for entry in preview["mutants"]], ["rtl/core.sv"])
+
+    def test_cli_advisory_is_additive_for_verify_and_audit(self):
+        _, patch = write_fixture(self.root)
+        faulty = self.root / "faulty.vcd"
+        with faulty.open("ab") as output:
+            output.write(b" " * 5_000_000)
+        listing = self.put("filelist.f", "rtl/capture.sv\n")
+        answer = self.put("answer.json", json.dumps(SUBMISSIONS[0][1]))
+        common = ["-f", listing, "--answer", answer, "--waveform", faulty,
+                  "--ref-waveform", self.root / "reference.vcd"]
+        verdict = self.run_cli("verify-rca", *common)
+        audit = self.run_cli("audit", *common, "--patch", patch)
+        self.assertEqual(verdict["verdicts"]["rca"]["status"], "SUPPORTED")
+        self.assertEqual(audit["evidence_level"], "L3_CAUSALLY_PROVEN")
+        self.assertEqual(verdict["waveform_advisory"], audit["waveform_advisory"])
+        self.assertEqual(verdict["waveform_advisory"]["code"], "LARGE_VCD")
+        self.assertNotIn(str(self.root), str(audit["waveform_advisory"]))
+
     def test_other_cli_entry_points_and_invalid_inputs(self):
         _rtl, patch = write_fixture(self.root)
         lst = self.put("rtl.f", "rtl/capture.sv\n")

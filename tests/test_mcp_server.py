@@ -23,7 +23,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch as mock_patch
 
-from chipjudge import has_pylibfst, has_pyslang
+from chipjudge import chain_temporal, has_pylibfst, has_pyslang
 from chipjudge._mcp_workspace import Workspace
 from chipjudge.mcp_server import serve
 
@@ -173,6 +173,27 @@ class McpServerTests(unittest.TestCase):
 
 
     @unittest.skipUnless(has_pyslang(), "pyslang is required for static syntax checks")
+    def test_patch_guard_uses_first_modified_line_and_real_repair_sites(self):
+        source = "// context before changed code\n" + SOURCE
+        after = source.replace("a & b", "a | b")
+        diff = "".join(
+            line
+            for name in ("bus/a.sv", "bus/z.sv")
+            for line in unified_diff(source.splitlines(keepends=True), after.splitlines(keepends=True),
+                                     fromfile=f"a/{name}", tofile=f"b/{name}")
+        )
+        replies = _memory([
+            *START, _call("judge_patch_guard", 2, rtl_sources={"bus/a.sv": source, "bus/z.sv": source}, patch=diff),
+        ])
+        payload = _result(replies[1])
+        self.assertEqual(payload["patch_guard"]["status"], "PASSED")
+        candidate = payload["ranker_candidate"]
+        self.assertEqual(candidate["location"], "bus/a.sv:3")
+        self.assertEqual(candidate["repair_sites"], ["bus/a.sv:3", "bus/z.sv:3"])
+        self.assertEqual(candidate["profile"]["evidence_findings"][0]["source"], "bus/a.sv")
+        self.assertNotIn("rtl.sv:1", repr(candidate))
+
+    @unittest.skipUnless(has_pyslang(), "pyslang is required for static syntax checks")
     def test_static_patch_guard_rejects_patched_rtl_syntax_error(self):
         invalid = SOURCE.replace("a & b", "a & ")
         patch = "".join(unified_diff(SOURCE.splitlines(keepends=True), invalid.splitlines(keepends=True),
@@ -286,6 +307,51 @@ class McpWorkspaceTests(unittest.TestCase):
         disabled = _memory([*START, _call("waveform_signals", 2, **wave)])
         self.assertIn("--workspace", disabled[1]["error"]["message"])
 
+    @unittest.skipUnless(has_pylibfst(), "FST extra is required")
+    def test_native_fst_space_before_vector_range_round_trips_through_queries(self):
+        fixture = (Path(__file__).resolve().parent / "fixtures" / "counter.fst").read_bytes()
+        self.put("counter.fst", fixture)
+        native = chain_temporal.pylibfst.get_scopes_signals
+
+        def names_with_range(handle):
+            scopes, signals = native(handle)
+            return scopes, {(chain_temporal._canonical_path(name) + " [7:0]"
+                             if chain_temporal._canonical_path(name).endswith(".cnt") else name): ident
+                            for name, ident in signals.items()}
+
+        args = {"waveform_paths": ["counter.fst"]}
+        with mock_patch.object(chain_temporal.pylibfst, "get_scopes_signals", side_effect=names_with_range):
+            answers = _memory([
+                *START,
+                _call("waveform_signals", 2, **args, keyword="cnt"),
+                _call("waveform_query", 3, **args, signal="tb_counter.u_dut.cnt [7:0]", time_ns=30),
+                _call("waveform_query", 4, **args, signal="tb_counter.u_dut.cnt", start_ns=20, end_ns=40),
+            ], workspace=Workspace(self.root))
+        paths = _result(answers[1])["signals"]
+        self.assertIn("tb_counter.u_dut.cnt", paths)
+        self.assertTrue(all(path == path.strip() and "[" not in path for path in paths))
+        result = _result(answers[2])
+        self.assertEqual((result["signal"], result["value"]), ("tb_counter.u_dut.cnt", "00000010"))
+        transitions = _result(answers[3])["transitions"]
+        self.assertIn({"time_ns": 30, "value": "00000010"}, transitions)
+
+    @unittest.skipUnless(has_pyslang(), "AST extra is required")
+    def test_waveform_advisory_is_read_only_and_returns_no_workspace_path(self):
+        self.put("dut.sv", SOURCE)
+        self.put("trace.vcd", VCD + " " * 5_000_000)
+        workspace = Workspace(self.root)
+        answers = _memory([
+            *START,
+            _call("verify_rca", 2, rtl_files=["dut.sv"], causal_chain=CHAIN, waveform_paths=["trace.vcd"]),
+            _call("waveform_query", 3, signal="dut.y", time_ns=10, waveform_paths=["trace.vcd"]),
+        ], workspace=workspace)
+        audit, point = (_result(reply) for reply in answers[1:])
+        self.assertEqual(audit["verdicts"]["rca"]["status"], "SUPPORTED")
+        self.assertEqual(point["value"], "1")
+        self.assertEqual(audit["waveform_advisory"], point["waveform_advisory"])
+        self.assertEqual(audit["waveform_advisory"]["code"], "LARGE_VCD")
+        self.assertNotIn(str(self.root), repr(answers))
+
     @unittest.skipUnless(has_pyslang(), "AST extra is required")
     def test_included_header_patch_checks_candidate_unit_and_keeps_workspace_read_only(self):
         tick = chr(96)
@@ -294,7 +360,7 @@ class McpWorkspaceTests(unittest.TestCase):
         initial = f"{tick}define MASK 1'b1\n{tick}define LIMIT 1'b1\n"
         self.put("rtl/dut.sv", source)
         self.put("inc/opts.svh", initial)
-        self.put("files.f", "+incdir+inc\nrtl/dut.sv\n")
+        self.put("files.f", "+incdir+inc\ninc/opts.svh\nrtl/dut.sv\n")
         snapshot = self.snapshot()
 
         def patch_for(after):

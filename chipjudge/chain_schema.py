@@ -82,6 +82,7 @@ _VIOLATION = _object({
 }, "signal", "actual", "expected")
 _FIX = _object({
     "source": _optional(_SOURCE),
+    "sources": _optional({"type": "array", "minItems": 1, "items": _SOURCE}),
     "target_signals": _optional({"type": "array", "minItems": 1, "items": _SIGNAL}),
 })
 CAUSAL_CHAIN_SCHEMA = _object({
@@ -273,6 +274,14 @@ def _validate_fix_anchor(raw: Any) -> dict[str, Any]:
     anchor: dict[str, Any] = {}
     if "source" in raw and raw["source"] is not None:
         anchor["source"] = _validate_rel_source(raw["source"], "fix_anchor.source")
+    if raw.get("sources") is not None:
+        sources = raw["sources"]
+        if not isinstance(sources, list) or not sources:
+            raise ValueError("fix_anchor.sources must be a non-empty list of relative paths")
+        anchor["sources"] = list(dict.fromkeys(
+            _validate_rel_source(source, f"fix_anchor.sources[{index}]")
+            for index, source in enumerate(sources)
+        ))
     if "target_signals" in raw and raw["target_signals"] is not None:
         sigs = raw["target_signals"]
         if not isinstance(sigs, list) or not sigs:
