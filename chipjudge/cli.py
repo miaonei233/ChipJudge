@@ -31,12 +31,13 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import hashlib
 import json
 from os.path import commonpath
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
@@ -45,6 +46,7 @@ from typing import Any, Callable, Sequence
 from .chain_schema import validate_causal_chain
 from .chain_structure import (
     _parse_syntax_tree,
+    _staged_source_root,
     build_signal_graph,
     extract_patch_modified_signals,
     has_pyslang,
@@ -56,7 +58,7 @@ from .doctor import diagnose_environment, format_doctor
 from .filelist import parse_filelist
 from .fsdb_adapter import FsdbSliceWaveformBackend
 from .mutation_audit import _select_mutants, _source_texts, audit_testbench, make_simulation_runner
-from .patch_judge import apply_patch, hashes
+from .patch_judge import _patch_path_verdict, _rebase_include_dirs, apply_patch, hashes
 from .provenance import evaluate_bundle
 from .ranker import rank_candidates
 from .reporter import (
@@ -115,7 +117,11 @@ def _add_filelists(cfg: dict[str, Any], lists: Sequence[Path]) -> None:
 def _filelist_patch_root(cfg: dict[str, Any]) -> None:
     if cfg.get("filelists") and cfg["rtl"] and cfg["rtl_dir"] is None:
         try:
-            cfg["rtl_dir"] = Path(commonpath([p.parent for p in cfg["rtl"]]))
+            common = Path(commonpath([p.parent for p in cfg["rtl"]]))
+            roots = [p.parent for p in cfg["filelists"]]
+            preferred = next((root for root in roots if all(p.is_relative_to(root) for p in cfg["rtl"])), common)
+            cfg["rtl_dir"] = preferred
+            cfg["legacy_filelist_root"] = common
             cfg["inferred_rtl_dir"] = True
         except ValueError:
             # Sources on separate drives are still usable for RCA.
@@ -128,6 +134,27 @@ def _default_allowed_rtl(cfg: dict[str, Any]) -> list[str]:
         p.relative_to(root).as_posix() if cfg["filelists"] and root and p.is_relative_to(root) else p.name
         for p in cfg["rtl"]
     ]
+
+
+def _filelist_patch_layout(cfg: dict[str, Any], root: Path, patch: Path, allowed: set[str]) -> tuple[Path, set[str]]:
+    legacy = cfg["legacy_filelist_root"]
+    if legacy == root:
+        return root, allowed
+    canonical = {p.relative_to(root).as_posix(): p for p in cfg["rtl"]}
+    flat = {p.relative_to(legacy).as_posix(): p for p in cfg["rtl"]}
+    # Resolve each allowed name once, with the primary root taking precedence.
+    permitted = {canonical.get(name, flat.get(name)) for name in allowed}
+    primary_allowed = {name for name, path in canonical.items() if path in permitted}
+    legacy_allowed = {name for name, path in flat.items() if path in permitted}
+    scan = subprocess.run(
+        ["git", "apply", "--numstat", "-z", str(patch.resolve())],
+        capture_output=True, timeout=15,
+    )
+    if (scan.returncode == 0
+            and _patch_path_verdict(scan.stdout, {}, primary_allowed) is not None
+            and _patch_path_verdict(scan.stdout, {}, legacy_allowed) is None):
+        return legacy, legacy_allowed
+    return root, primary_allowed
 
 
 def load_task_config(path: str | Path) -> dict[str, Any]:
@@ -572,7 +599,12 @@ def _evaluate_patch(
         )
 
     allowed = set(cfg.get("allowed_rtl") or [])
+    if cfg.get("inferred_rtl_dir"):
+        rtl_dir, allowed = _filelist_patch_layout(cfg, rtl_dir, patch_path, allowed)
     signal_alignment: dict[str, Any] = {"status": "NOT_PROVIDED"}
+    stage_policy = cfg.get("stage_policy")
+    include_dirs = cfg.get("include_dirs") or ()
+    translation_units = [path.relative_to(rtl_dir).as_posix() for path in cfg["rtl"]] if stage_policy else []
 
     with TemporaryDirectory(prefix="cj_cli_guard_") as tmp:
         stage = Path(tmp) / "work"
@@ -584,9 +616,11 @@ def _evaluate_patch(
         else:
             shutil.copytree(rtl_dir, stage)
         log_path = Path(tmp) / "patch.log"
+        stage_includes = _rebase_include_dirs(include_dirs, rtl_dir, stage) if stage_policy else include_dirs
         err = apply_patch(
             stage, patch_path, allowed, log_path, _source_policy=source_policy,
-            _include_dirs=cfg.get("include_dirs") or (), _defines=cfg.get("defines") or (),
+            _stage_policy=stage_policy, _translation_units=translation_units,
+            _include_dirs=stage_includes, _defines=cfg.get("defines") or (),
         )
         if err is not None:
             log_text = log_path.read_text(encoding="utf-8", errors="replace").strip() if log_path.is_file() else ""
@@ -597,15 +631,19 @@ def _evaluate_patch(
                 {"status": "NOT_PROVIDED"},
             )
 
+        if stage_policy is not None:
+            stage_policy(stage)
+
         if require_valid_syntax:
-            for rel in sorted(allowed):
+            for rel in translation_units if stage_policy else sorted(allowed):
                 path = stage / rel
                 if not path.is_file():
                     continue
-                tree, _ = _parse_syntax_tree(
-                    path.read_text(encoding="utf-8-sig"), name=rel,
-                    include_dirs=cfg.get("include_dirs") or (), defines=cfg.get("defines") or (),
-                )
+                with _staged_source_root(stage) if stage_policy else nullcontext():
+                    tree, _ = _parse_syntax_tree(
+                        path.read_text(encoding="utf-8-sig"), name=rel,
+                        include_dirs=stage_includes, defines=cfg.get("defines") or (),
+                    )
                 if any(diag.isError() for diag in tree.diagnostics):
                     return (
                         {"status": "BLOCKED", "error": "RTL_SYNTAX_ERROR", "source": rel},
@@ -617,7 +655,7 @@ def _evaluate_patch(
         if validated_chain is not None and has_pyslang():
             before_pairs: list[tuple[str, str]] = []
             after_pairs: list[tuple[str, str]] = []
-            for rel in sorted(allowed):
+            for rel in translation_units if stage_policy else sorted(allowed):
                 bfile = rtl_dir / rel
                 afile = stage / rel
                 if bfile.is_file() and afile.is_file():
@@ -627,8 +665,10 @@ def _evaluate_patch(
                 mod_sigs = extract_patch_modified_signals(
                     before_pairs,
                     after_pairs,
-                    include_dirs=cfg.get("include_dirs") or (),
+                    include_dirs=include_dirs,
                     defines=cfg.get("defines") or (),
+                    _after_include_dirs=stage_includes,
+                    _after_source_root=stage if stage_policy else None,
                 )
                 g = graph or build_signal_graph(
                     cfg.get("rtl") or before_pairs,
@@ -694,8 +734,10 @@ def _compute_unified_verdict(
         cons = {"status": "NOT_PROVIDED", "reason": "SINGLE_TRACK_ONLY"}
     elif patch_ok and rca_ok and a_st == "CONFLICT":
         cons = {"status": "CONFLICT", "reason": "PATCH_RCA_SIGNAL_MISMATCH"}
-    elif patch_ok and rca_ok:
+    elif patch_ok and rca_ok and a_st == "CONSISTENT":
         cons = {"status": "CONSISTENT", "reason": signal_alignment.get("reason") or "PATCH_AND_RCA_ALIGNED"}
+    elif patch_ok and rca_ok:
+        cons = {"status": "UNVERIFIED", "reason": signal_alignment.get("reason", "PATCH_ALIGNMENT_NOT_VERIFIED")}
     elif patch_ok and rca_bad:
         cons = {"status": "CONFLICT", "reason": "PASSING_PATCH_WITH_CONTRADICTED_RCA"}
     elif patch_ok and (rca_verdict.get("chain_structure") or {}).get("status") == "UNVERIFIED_STRUCTURE":
@@ -714,7 +756,7 @@ def _compute_unified_verdict(
     elif patch_ok and rca_ok and cons["status"] == "CONSISTENT":
         level = "L3_CAUSALLY_PROVEN" if (sim_executed or dyn_verified) else "L2_CHAIN_VERIFIED"
     elif patch_ok and r_st == "NOT_PROVIDED":
-        level = "L3_CAUSALLY_PROVEN" if sim_executed else "L2_CHAIN_VERIFIED"
+        level = "L1_PATCH_VERIFIED" if sim_executed else "L1_GUARD_PASSED"
     elif rca_ok:
         level = "L2_CHAIN_VERIFIED"
     elif r_st == "INSUFFICIENT_EVIDENCE":

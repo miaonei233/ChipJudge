@@ -83,7 +83,7 @@ class Workspace:
         for name in paths:
             path = self.path(name)
             try:
-                parsed = parse_filelist(path, workspace_root=self.root)
+                parsed = parse_filelist(path, workspace_root=self.root, environment={"WORKSPACE_ROOT": str(self.root)})
             except (ValueError, OSError):
                 raise WorkspaceInputError("Invalid workspace filelist (check its paths, flags and nested lists)") from None
             rtl.extend(parsed["rtl"])
@@ -262,7 +262,6 @@ class WorkspaceRtl:
         self.headers: set[str] = set()
         self._scanned: set[str] = set()
         self._sources: set[str] = set()
-        self._patch_sources: set[str] = set()
         self.include_dirs = [stage / path.relative_to(workspace.root) for path in includes]
         for path in self.include_dirs:
             self._check_stage_path(path)
@@ -288,7 +287,7 @@ class WorkspaceRtl:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(text.encode("utf-8"))
 
-    def _check_sources(self, sources: dict[str, str]) -> None:
+    def _check_sources(self, sources: dict[str, str], *, from_stage: bool = False) -> None:
         macros: set[str] = set()
         pending = list(sources.items())
         while pending:
@@ -313,22 +312,26 @@ class WorkspaceRtl:
                         raise WorkspaceInputError("Include path escapes the staged workspace")
                     if not resolved.is_file():
                         continue
+                    self._check_stage_path(alias)
                     found = True
                     header = alias.relative_to(self.stage).as_posix()
                     self.headers.add(header)
                     if header in self._scanned or header in self._sources:
                         continue
                     self._scanned.add(header)
-                    content = read_workspace_rtl(resolved)
-                    self._write(header, content)
+                    if from_stage and alias.is_file():
+                        content = read_workspace_rtl(alias)
+                    else:
+                        content = read_workspace_rtl(resolved)
+                        self._write(header, content)
                     pending.append((header, content))
                 if not found:
                     raise WorkspaceInputError("A literal Verilog include was not found in the permitted workspace")
         if not macros <= self.declared:
             raise WorkspaceInputError("Disallowed or unresolved Verilog preprocessor directive")
 
-    def patch_policy(self, name: str, text: str) -> None:
-        self._patch_sources.add(name)
-        self._check_sources({name: text})
-        if self.headers & self._patch_sources:
-            raise WorkspaceInputError("Patching RTL that is also used as an include is unsupported")
+    def check_candidate(self, stage: Path) -> None:
+        candidate = WorkspaceRtl(self.workspace, stage, self.includes, self.defines)
+        candidate._sources.update(self._sources | self.headers)
+        sources = {name: read_workspace_rtl(stage / name) for name in candidate._sources}
+        candidate._check_sources(sources, from_stage=True)

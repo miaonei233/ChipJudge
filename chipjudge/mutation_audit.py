@@ -14,9 +14,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from difflib import unified_diff
-from itertools import count
+from bisect import bisect_left, bisect_right
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from itertools import accumulate, count, islice
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -61,6 +62,40 @@ def generate_rtl_mutants(
     _check_limit(max_mutants)
     if not has_pyslang():
         raise RuntimeError('RTL mutation generation requires pyslang. Run pip install "chipjudge[ast]".')
+    return list(islice(_iter_rtl_mutants(source_text, filename, include_dirs, defines), max_mutants))
+
+
+def _mutation_diff(
+    source: bytes, offsets: list[int], start: int, end: int, replacement: bytes, filename: str,
+) -> str:
+    """Render the one changed range plus three lines of context on each side."""
+    first = bisect_right(offsets, start) - 1
+    stop = bisect_left(offsets, end)
+    left, right = max(first - 3, 0), min(stop + 3, len(offsets) - 1)
+    new = source[offsets[first]:start] + replacement + source[end:offsets[stop]]
+    new_lines = new.splitlines(keepends=True)
+    old_count = right - left
+    new_count = old_count - (stop - first) + len(new_lines)
+    hunk = [
+        f"--- a/{filename}\n+++ b/{filename}\n@@ -{left + 1},{old_count} +{left + 1},{new_count} @@\n".encode()
+    ]
+    groups = (
+        (b" ", source[offsets[left]:offsets[first]].splitlines(keepends=True)),
+        (b"-", source[offsets[first]:offsets[stop]].splitlines(keepends=True)),
+        (b"+", new_lines),
+        (b" ", source[offsets[stop]:offsets[right]].splitlines(keepends=True)),
+    )
+    for prefix, lines in groups:
+        for line in lines:
+            hunk.append(prefix + line)
+            if not line.endswith(b"\n"):
+                hunk.append(b"\n\\ No newline at end of file\n")
+    return b"".join(hunk).decode("utf-8")
+
+
+def _iter_rtl_mutants(
+    source_text: str, filename: str, include_dirs: Sequence[str | Path], defines: Sequence[str],
+) -> Iterator[dict[str, Any]]:
     tree, sm = _parse_syntax_tree(source_text, name=filename, include_dirs=include_dirs, defines=defines)
     if any(diag.isError() for diag in tree.diagnostics):
         raise ValueError(f"Cannot mutate RTL with syntax errors: {filename}")
@@ -99,7 +134,7 @@ def generate_rtl_mutants(
                 statement = statement.statement
             walk(statement, True)
             return
-        if kind == SyntaxKind.ContinuousAssign:
+        if kind in (SyntaxKind.ContinuousAssign, SyntaxKind.NetDeclaration):
             active = True
         if active and kind == SyntaxKind.ForLoopStatement:
             walk(node.statement, True)
@@ -129,27 +164,22 @@ def generate_rtl_mutants(
         for child in _children(node):
             walk(child, active)
 
-    if max_mutants == 0:
-        return []
     walk(tree.root)
-    mutants = []
+    offsets = [0, *accumulate(map(len, source.splitlines(keepends=True)))]
+    number = 0
     for (line, _column, kind), (start, end, after) in sorted(candidates.items()):
         before = source[start:end].decode("utf-8")
-        mutated = (source[:start] + after.encode() + source[end:]).decode("utf-8")
+        replacement = after.encode("utf-8")
+        mutated = (source[:start] + replacement + source[end:]).decode("utf-8")
         parsed, _mutant_sm = _parse_syntax_tree(mutated, name=filename, include_dirs=include_dirs, defines=defines)
         if any(diag.isError() for diag in parsed.diagnostics):
             continue
-        diff_lines = unified_diff(source_text.splitlines(keepends=True), mutated.splitlines(keepends=True),
-                                  fromfile=f"a/{filename}", tofile=f"b/{filename}")
-        diff = "".join(text if text.endswith("\n") else text + "\n\\ No newline at end of file\n"
-                       for text in diff_lines)
-        mutants.append({
-            "mutant_id": f"M{len(mutants) + 1:03d}", "source": filename, "line": line, "kind": kind,
+        diff = _mutation_diff(source, offsets, start, end, replacement, filename)
+        number += 1
+        yield {
+            "mutant_id": f"M{number:03d}", "source": filename, "line": line, "kind": kind,
             "before": before, "after": after, "mutated_source": mutated, "diff": diff,
-        })
-        if len(mutants) >= max_mutants:
-            break
-    return mutants
+        }
 
 
 def _source_texts(rtl_sources: Mapping[str, str] | Sequence[tuple[str, str] | str | Path]) -> dict[str, str]:
@@ -176,16 +206,19 @@ def _select_mutants(
     names = set(sources) if targets is None else {_relative_name(name) for name in targets}
     if not names <= sources.keys():
         raise ValueError("Mutation targets must be staged source filenames")
+    if not names or not limit:
+        return []
+    if not has_pyslang():
+        raise RuntimeError('RTL mutation generation requires pyslang. Run pip install "chipjudge[ast]".')
+    pending = deque(_iter_rtl_mutants(sources[name], name, include_dirs, defines) for name in sorted(names))
     mutants = []
-    for name in sorted(names):
-        if len(mutants) >= limit:
-            break
-        for mutant in generate_rtl_mutants(
-            sources[name], filename=name, max_mutants=limit - len(mutants),
-            include_dirs=include_dirs, defines=defines,
-        ):
+    while pending and len(mutants) < limit:
+        variants = pending.popleft()
+        mutant = next(variants, None)
+        if mutant is not None:
             mutant["mutant_id"] = f"M{len(mutants) + 1:03d}"
             mutants.append(mutant)
+            pending.append(variants)
     return mutants
 
 

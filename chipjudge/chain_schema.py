@@ -37,6 +37,67 @@ _VALUE_STR_RE = re.compile(r"(?:\d+'[bBoOdDhH][0-9a-fA-FxXzZ_]+|0[xX][0-9a-fA-F_
 _MAX_SIGNAL_VALUE = (1 << 128) - 1
 
 
+def _object(properties: dict[str, Any], *required: str) -> dict[str, Any]:
+    return {"type": "object", "properties": properties, "required": list(required), "additionalProperties": False}
+
+
+def _optional(schema: dict[str, Any]) -> dict[str, Any]:
+    return {"anyOf": [schema, {"type": "null"}]}
+
+
+_SIGNAL = {"type": "string", "pattern": f"^{_SIGNAL_RE.pattern}$"}
+_IDENT = {"type": "string", "pattern": f"^{_IDENT_RE.pattern}$"}
+_SOURCE = {"type": "string", "minLength": 1, "description": "Relative POSIX RTL path inside the inputs"}
+_VALUE = {"anyOf": [
+    {"type": "integer", "minimum": 0, "maximum": _MAX_SIGNAL_VALUE},
+    {"type": "string", "pattern": f"^{_VALUE_STR_RE.pattern}$"},
+]}
+_TIME = {"type": "number", "minimum": 0, "description": "Time in nanoseconds"}
+_LINE = {"type": "integer", "minimum": 1}
+_REFS = _optional({"type": "array", "items": _LINE})
+_CONDITION = _object(
+    {"signal": _SIGNAL, "value": _VALUE, "time_ns": _optional(_TIME), "module": _optional(_IDENT)},
+    "signal", "value",
+)
+_TRIGGER = _object({
+    "parameters": {
+        "type": "object", "propertyNames": _IDENT, "additionalProperties": {"type": ["integer", "string", "boolean"]},
+    },
+    "conditions": {"type": "array", "items": _CONDITION}, "evidence_refs": _REFS,
+})
+_DRIVER = _object({
+    "source": _SOURCE, "line_start": _LINE, "line_end": _LINE, "driven_signal": _SIGNAL,
+    "module": _optional(_IDENT), "evidence_refs": _REFS,
+}, "source", "line_start", "driven_signal")
+_HOP = _object({
+    "from_signal": _SIGNAL, "to_signal": _SIGNAL, "edge_kind": {"enum": sorted(EDGE_KINDS)},
+    "from_module": _optional(_IDENT), "to_module": _optional(_IDENT),
+    "from_time_ns": _optional(_TIME), "to_time_ns": _optional(_TIME),
+    "from_value": _optional(_VALUE), "to_value": _optional(_VALUE), "evidence_refs": _REFS,
+}, "from_signal", "to_signal", "edge_kind")
+_VIOLATION = _object({
+    "signal": _SIGNAL, "actual": _VALUE, "expected": _VALUE, "module": _optional(_IDENT),
+    "time_ns": _optional(_TIME), "spec_clause": _optional({"type": "string", "minLength": 1}),
+    "evidence_refs": _REFS,
+}, "signal", "actual", "expected")
+_FIX = _object({
+    "source": _optional(_SOURCE),
+    "target_signals": _optional({"type": "array", "minItems": 1, "items": _SIGNAL}),
+})
+CAUSAL_CHAIN_SCHEMA = _object({
+    "trigger": _TRIGGER, "faulty_driver": _DRIVER, "hops": {"type": "array", "items": _HOP},
+    "violation": _VIOLATION, "fix_anchor": _optional(_FIX),
+}, "faulty_driver", "violation")
+
+
+def _reject_unknown(raw: dict[Any, Any], schema: dict[str, Any], field: str) -> None:
+    unknown = raw.keys() - schema["properties"].keys()
+    if unknown:
+        names = ", ".join(sorted(map(repr, unknown)))
+        allowed = ", ".join(schema["properties"])
+        raise ValueError(f"{field} contains unknown field(s) {names}. Allowed fields: {allowed}")
+
+
 def _validate_signal_name(value: Any, field: str) -> str:
     if not isinstance(value, str) or not _SIGNAL_RE.fullmatch(value):
         raise ValueError(f"{field} must be a valid RTL signal identifier, got {value!r}")
@@ -69,7 +130,7 @@ def _validate_signal_value(value: Any, field: str) -> int | str:
 
 
 def _validate_time_ns(value: Any, field: str) -> int | float:
-    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+    if type(value) not in (int, float) or value < 0 or (type(value) is float and not math.isfinite(value)):
         raise ValueError(f"{field} must be a finite nonnegative number, got {value!r}")
     return value
 
@@ -87,6 +148,7 @@ def _validate_evidence_refs(raw: Any, field: str, evidence_count: int | None) ->
 def _validate_trigger(raw: Any, evidence_count: int | None) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("causal_chain.trigger must be a JSON object")
+    _reject_unknown(raw, _TRIGGER, "causal_chain.trigger")
     parameters = raw.get("parameters", {})
     if not isinstance(parameters, dict) or any(
         not isinstance(k, str) or not _IDENT_RE.fullmatch(k) or type(v) not in (int, str, bool)
@@ -101,6 +163,7 @@ def _validate_trigger(raw: Any, evidence_count: int | None) -> dict[str, Any]:
     for idx, cond in enumerate(raw_conds):
         if not isinstance(cond, dict):
             raise ValueError(f"trigger.conditions[{idx}] must be an object")
+        _reject_unknown(cond, _CONDITION, f"causal_chain.trigger.conditions[{idx}]")
         entry: dict[str, Any] = {
             "signal": _validate_signal_name(cond.get("signal"), f"trigger.conditions[{idx}].signal"),
             "value": _validate_signal_value(cond.get("value"), f"trigger.conditions[{idx}].value"),
@@ -123,6 +186,7 @@ def _validate_trigger(raw: Any, evidence_count: int | None) -> dict[str, Any]:
 def _validate_faulty_driver(raw: Any, evidence_count: int | None) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("causal_chain.faulty_driver must be a JSON object")
+    _reject_unknown(raw, _DRIVER, "causal_chain.faulty_driver")
     source = _validate_rel_source(raw.get("source"), "faulty_driver.source")
     line_start = raw.get("line_start")
     line_end = raw.get("line_end", line_start)
@@ -146,8 +210,9 @@ def _validate_faulty_driver(raw: Any, evidence_count: int | None) -> dict[str, A
 def _validate_hop(raw: Any, index: int, evidence_count: int | None) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError(f"causal_chain.hops[{index}] must be a JSON object")
+    _reject_unknown(raw, _HOP, f"causal_chain.hops[{index}]")
     edge_kind = raw.get("edge_kind")
-    if edge_kind not in EDGE_KINDS:
+    if not isinstance(edge_kind, str) or edge_kind not in EDGE_KINDS:
         raise ValueError(
             f"causal_chain.hops[{index}].edge_kind must be one of {sorted(EDGE_KINDS)}, got {edge_kind!r}"
         )
@@ -177,6 +242,7 @@ def _validate_hop(raw: Any, index: int, evidence_count: int | None) -> dict[str,
 def _validate_violation(raw: Any, evidence_count: int | None) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("causal_chain.violation must be a JSON object")
+    _reject_unknown(raw, _VIOLATION, "causal_chain.violation")
     actual = _validate_signal_value(raw.get("actual"), "violation.actual")
     expected = _validate_signal_value(raw.get("expected"), "violation.expected")
     if actual == expected:
@@ -203,6 +269,7 @@ def _validate_violation(raw: Any, evidence_count: int | None) -> dict[str, Any]:
 def _validate_fix_anchor(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("causal_chain.fix_anchor must be a JSON object")
+    _reject_unknown(raw, _FIX, "causal_chain.fix_anchor")
     anchor: dict[str, Any] = {}
     if "source" in raw and raw["source"] is not None:
         anchor["source"] = _validate_rel_source(raw["source"], "fix_anchor.source")
@@ -220,6 +287,7 @@ def validate_causal_chain(raw: Any, *, evidence_count: int | None = None) -> dic
     """Validate and normalize a v2 ``causal_chain`` object fail-closed."""
     if not isinstance(raw, dict):
         raise ValueError("causal_chain must be a JSON object")
+    _reject_unknown(raw, CAUSAL_CHAIN_SCHEMA, "causal_chain")
     if "faulty_driver" not in raw or "violation" not in raw:
         raise ValueError("causal_chain requires at least faulty_driver and violation")
 

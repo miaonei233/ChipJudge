@@ -75,6 +75,22 @@ endmodule
 
 
 class CausalChainSchemaTests(unittest.TestCase):
+    def test_unknown_keys_fail_closed_at_each_schema_level(self) -> None:
+        driver = {"source": "unit_dut.sv", "line_start": 1, "driven_signal": "q"}
+        violation = {"signal": "q", "actual": 1, "expected": 0}
+        hop = {"from_signal": "d", "to_signal": "q", "edge_kind": "sequential"}
+        for fields, expected in (
+            ({"violaton": {}}, "causal_chain"),
+            ({"trigger": {"parameter": {}}}, "trigger"),
+            ({"trigger": {"conditions": [{"signal": "d", "value": 1, "time": 1}]}}, "conditions"),
+            ({"faulty_driver": {**driver, "line": 1}}, "faulty_driver"),
+            ({"hops": [{**hop, "to_time": 2}]}, "hops"),
+            ({"violation": {**violation, "time": 1}}, "violation"),
+            ({"fix_anchor": {"target_signal": "q"}}, "fix_anchor"),
+        ):
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, expected + ".*unknown"):
+                validate_causal_chain({"faulty_driver": driver, "violation": violation, **fields})
+
     def test_valid_chain_and_fail_closed_rejections(self) -> None:
         valid = {
             "trigger": {"parameters": {"W": 8}, "conditions": [{"signal": "en", "value": 1, "time_ns": 10}]},
@@ -107,6 +123,92 @@ class CausalChainSchemaTests(unittest.TestCase):
 
 @unittest.skipUnless(has_pyslang(), "pyslang is required for AST structural tests")
 class Engine1AstStructureTests(unittest.TestCase):
+    def test_net_declaration_drivers_are_combinational_and_align_patches(self) -> None:
+        source = ("module unit_dut(input a,b,output wire out=a);\n"
+                  "wire eligible = a &&\n       b, launch = eligible || b;\n"
+                  "logic variable_init = a;\nendmodule\n")
+        graph = build_signal_graph([("unit_dut.sv", source)])
+        records = {row.lhs_signals[0]: row for row in graph.assignments}
+        self.assertEqual(set(records), {"out", "eligible", "launch"})
+        self.assertEqual((records["eligible"].line_start, records["eligible"].line_end), (2, 3))
+        self.assertEqual(records["eligible"].rhs_signals, ("a", "b"))
+        self.assertEqual(records["eligible"].edge_kind, "combinational")
+        self.assertEqual(verify_driver_ownership(graph, {
+            "source": "unit_dut.sv", "line_start": 2, "line_end": 3, "driven_signal": "eligible",
+        })["status"], "SUPPORTED")
+        after = source.replace("a &&", "a ||").replace("eligible || b", "eligible && b")
+        self.assertEqual(extract_patch_modified_signals([("unit_dut.sv", source)], [("unit_dut.sv", after)]),
+                         {"unit_dut": {"eligible", "launch"}})
+
+    def test_generate_prunes_only_known_dead_branches(self) -> None:
+        source = ("module unit_dut #(parameter int ENABLE=1)(input a,b,c, output y);\n"
+                  "localparam int SELECTED = ENABLE + `OFFSET;\n"
+                  "if (SELECTED == 2) begin\n  assign y=a;\n"
+                  "end else begin\n  assign y=b;\n  external_pad dead(.io(c));\nend\nendmodule\n")
+        for value, active, inactive in ((1, "a", "b"), (0, "b", "a")):
+            graph = build_signal_graph([("unit_dut.sv", source)], defines=[f"OFFSET={value}"])
+            for name, status in ((active, "SUPPORTED"), (inactive, "CONTRADICTED")):
+                result = verify_hop(graph, {"from_signal": name, "to_signal": "y", "edge_kind": "combinational"})
+                self.assertEqual(result["status"], status)
+            self.assertEqual(bool(graph.opaque_instances), active == "b")
+
+        for condition in ("a", "1'bx"):
+            with self.subTest(condition=condition):
+                graph = build_signal_graph([("unit_dut.sv", source.replace("SELECTED == 2", condition))],
+                                           defines=["OFFSET=1"])
+                self.assertEqual(len(graph.assignments), 2)
+
+    def test_generate_keeps_both_branches_when_instances_override_parameter(self) -> None:
+        child = ("module unit_dut #(parameter ENABLE=1)(input a,b, output y);\n"
+                 "if (ENABLE) assign y=a; else assign y=b; endmodule\n")
+        parent = ("module parent(input a,b,output x,y);"
+                  " unit_dut active(a,b,x); unit_dut #(.ENABLE(0)) inactive(a,b,y); endmodule\n")
+        graph = build_signal_graph([("unit_dut.sv", child), ("parent.sv", parent)])
+        self.assertEqual({rec.rhs_signals for rec in graph.assignments}, {("ENABLE", "a"), ("ENABLE", "b")})
+
+    def test_causal_chain_terminal_matches_violation_or_zero_hop_direct_edge(self) -> None:
+        source = ("module unit_dut(input a, output z, output unconnected);\n"
+                  "wire x = a;\nwire y = x;\nassign z = y;\nendmodule\n")
+        graph = build_signal_graph([("unit_dut.sv", source)])
+        driver = {"source": "unit_dut.sv", "line_start": 2, "driven_signal": "x"}
+        hop = {"from_signal": "x", "to_signal": "unit_dut.y", "edge_kind": "combinational"}
+        for hops, signal, reason in (
+            ([hop], "y", "CAUSAL_CHAIN_STRUCTURE_VERIFIED"),
+            ([hop], "z", "CHAIN_DOES_NOT_REACH_VIOLATION"),
+            ([hop], "missing", "CHAIN_DOES_NOT_REACH_VIOLATION"),
+            ([], "unit_dut.x", "CAUSAL_CHAIN_STRUCTURE_VERIFIED"),
+            ([], "y", "CAUSAL_CHAIN_STRUCTURE_VERIFIED"),
+            ([], "z", "CHAIN_DOES_NOT_REACH_VIOLATION"),
+            ([], "unconnected", "CHAIN_DOES_NOT_REACH_VIOLATION"),
+        ):
+            with self.subTest(hops=hops, signal=signal):
+                chain = validate_causal_chain({"faulty_driver": driver, "hops": hops,
+                                               "violation": {"signal": signal, "actual": 1, "expected": 0}})
+                verified = verify_causal_chain_structure(graph, chain)
+                self.assertEqual(verified["reason"], reason)
+                self.assertEqual(verified["status"], "CONTRADICTED" if reason.startswith("CHAIN") else "SUPPORTED")
+
+    def test_ambiguous_short_name_cannot_substitute_for_wrong_module_endpoint(self) -> None:
+        first = "module first(input a, output result); assign result=a; endmodule"
+        second = "module second(input b, output result); assign result=b; endmodule"
+        graph = build_signal_graph([("first.sv", first), ("second.sv", second)])
+        chain = validate_causal_chain({
+            "faulty_driver": {"source": "first.sv", "line_start": 1, "driven_signal": "result"},
+            "hops": [{"from_signal": "a", "to_signal": "result", "edge_kind": "combinational"}],
+            "violation": {"signal": "second.result", "actual": 1, "expected": 0},
+        })
+        self.assertEqual(verify_causal_chain_structure(graph, chain)["reason"], "CHAIN_DOES_NOT_REACH_VIOLATION")
+        chain["hops"] = []
+        self.assertEqual(verify_causal_chain_structure(graph, chain)["reason"], "CHAIN_DOES_NOT_REACH_VIOLATION")
+
+    def test_patch_signals_include_changed_instance_port_expression(self) -> None:
+        before = "module unit_dut(input oe, other); external_pad u(.oe(!oe), .d(other)); endmodule"
+        after = before.replace("!oe", "oe")
+        self.assertEqual(extract_patch_modified_signals([("unit_dut.sv", before)], [("unit_dut.sv", after)]),
+                         {"unit_dut": {"oe"}})
+        self.assertEqual(extract_patch_modified_signals([("unit_dut.sv", after)],
+                                                       [("unit_dut.sv", after.replace(".oe(oe)", ".oe( oe )"))]), {})
+
     def test_driver_ownership_distinguishes_write_vs_read_only(self) -> None:
         graph = build_signal_graph([("dut.sv", SAMPLE_RTL)])
         ok = verify_driver_ownership(

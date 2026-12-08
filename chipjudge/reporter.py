@@ -27,6 +27,8 @@ _LEVEL_STYLE: dict[str, tuple[str, str, str]] = {
     "L3_CAUSALLY_PROVEN": ("#065f46", "#d1fae5", "L3 · CAUSALLY PROVEN"),
     "L2_CHAIN_VERIFIED": ("#1e40af", "#dbeafe", "L2 · CHAIN VERIFIED"),
     "L1_OBSERVATION_ONLY": ("#92400e", "#fef3c7", "L1 · OBSERVATION ONLY"),
+    "L1_GUARD_PASSED": ("#92400e", "#fef3c7", "L1 · GUARD PASSED"),
+    "L1_PATCH_VERIFIED": ("#92400e", "#fef3c7", "L1 · PATCH VERIFIED"),
     "L0_REJECTED": ("#991b1b", "#fee2e2", "L0 · REJECTED"),
     "UNSPECIFIED": ("#374151", "#f3f4f6", "UNSPECIFIED"),
 }

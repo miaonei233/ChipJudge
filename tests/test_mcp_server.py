@@ -102,6 +102,25 @@ class McpServerTests(unittest.TestCase):
             self.assertTrue(tool["annotations"]["readOnlyHint"])
             self.assertFalse(tool["inputSchema"]["additionalProperties"])
 
+    def test_schema_describes_nested_chain_and_malformed_chain_is_tool_error(self):
+        invalid = {**CHAIN, "violation": {**CHAIN["violation"], "time": 10}}
+        replies = _memory([
+            *START, _request("tools/list", 2),
+            _call("verify_rca", 3, rtl_sources={"dut.sv": SOURCE}, causal_chain=invalid),
+            _call("verify_rca", 4, rtl_sources={"dut.sv": SOURCE}, causal_chain=[]),
+        ])
+        tools = {tool["name"]: tool["inputSchema"] for tool in replies[1]["result"]["tools"]}
+        contract = tools["chipjudge_verify_rca"]["properties"]["causal_chain"]
+        self.assertFalse(contract["additionalProperties"])
+        self.assertEqual(set(contract["properties"]), {"trigger", "faulty_driver", "hops", "violation", "fix_anchor"})
+        self.assertEqual(set(contract["properties"]["hops"]["items"]["required"]),
+                         {"from_signal", "to_signal", "edge_kind"})
+        for reply in replies[2:]:
+            self.assertTrue(reply["result"]["isError"])
+            self.assertNotIn("ranker_candidate", json.dumps(reply))
+            self.assertNotIn("rtl.sv:1", json.dumps(reply))
+        self.assertIn("time_ns", replies[2]["result"]["content"][0]["text"])
+
     def test_protocol_and_tool_arguments_errors(self):
         requests = [
             _request("tools/list", "early"),
@@ -232,7 +251,74 @@ class McpWorkspaceTests(unittest.TestCase):
         self.assertNotIn("cj_cli_guard_", proc.stdout)
         return {reply["id"]: reply for reply in map(json.loads, proc.stdout.splitlines())}
 
-    @unittest.skipUnless(has_pyslang() and has_pylibfst(), "AST and native FST extras are required")
+    def test_workspace_waveform_list_and_queries_are_bounded_and_read_only(self):
+        source = VCD.replace("$upscope $end", "$upscope $end\n$scope module alt $end\n"
+                             "$var wire 1 % y $end\n$upscope $end")
+        source = source.replace("0#", "0#\n1%")
+        self.put("trace.vcd", source)
+        snapshot = self.snapshot()
+        wave = {"waveform_paths": ["trace.vcd"]}
+        replies = _memory([
+            *START, _request("tools/list", 2),
+            _call("waveform_signals", 3, **wave, keyword="Y", limit=1),
+            _call("waveform_signals", 4, **wave, prefix="dut."),
+            _call("waveform_query", 5, **wave, signal="dut.y", time_ns=10),
+            _call("waveform_query", 6, **wave, signal="dut.y", start_ns=0, end_ns=10, limit=1),
+            _call("waveform_query", 7, **wave, signal="y", time_ns=10),
+            _call("waveform_query", 8, **wave, signal="dut.y", start_ns=10, end_ns=0),
+            _call("waveform_signals", 9, waveform_paths=["../trace.vcd"]),
+        ], workspace=Workspace(self.root))
+        tools = {tool["name"]: tool["inputSchema"] for tool in replies[1]["result"]["tools"]}
+        self.assertIn("chipjudge_waveform_query", tools)
+        guard = tools["chipjudge_judge_patch_guard"]["properties"]
+        self.assertFalse({"waveform_paths", "fsdb_index", "ref_waveform_paths", "ref_fsdb_index"} & guard.keys())
+        self.assertEqual(_result(replies[2]), {"signals": ["alt.y"], "total": 2, "truncated": True})
+        self.assertEqual(_result(replies[3])["signals"], ["dut.a", "dut.y"])
+        self.assertEqual(_result(replies[4])["value"], "1")
+        self.assertEqual(_result(replies[5])["transitions"], [{"time_ns": 0, "value": "0"}])
+        self.assertTrue(_result(replies[5])["truncated"])
+        for reply in replies[6:]:
+            self.assertEqual(reply["error"]["code"], -32602)
+        self.assertIn("WAVEFORM_SIGNAL_AMBIGUOUS", replies[6]["error"]["message"])
+        self.assertIn("alt.y, dut.y", replies[6]["error"]["message"])
+        self.assertNotIn(str(self.root), json.dumps(replies))
+        self.assertEqual(self.snapshot(), snapshot)
+        disabled = _memory([*START, _call("waveform_signals", 2, **wave)])
+        self.assertIn("--workspace", disabled[1]["error"]["message"])
+
+    @unittest.skipUnless(has_pyslang(), "AST extra is required")
+    def test_included_header_patch_checks_candidate_unit_and_keeps_workspace_read_only(self):
+        tick = chr(96)
+        source = (f'{tick}include <opts.svh>\n' + SOURCE.replace("a & b", f"a & {tick}MASK").replace(
+            "endmodule", f"assert property (@(posedge a) y == {tick}LIMIT);\nendmodule"))
+        initial = f"{tick}define MASK 1'b1\n{tick}define LIMIT 1'b1\n"
+        self.put("rtl/dut.sv", source)
+        self.put("inc/opts.svh", initial)
+        self.put("files.f", "+incdir+inc\nrtl/dut.sv\n")
+        snapshot = self.snapshot()
+
+        def patch_for(after):
+            return "".join(unified_diff(initial.splitlines(keepends=True), after.splitlines(keepends=True),
+                                        fromfile="a/inc/opts.svh", tofile="b/inc/opts.svh"))
+
+        responses = _memory([
+            *START,
+            _call("judge_patch_guard", 2, filelist="files.f", allowed_rtl=["inc/opts.svh"],
+                  patch=patch_for(initial.replace("MASK 1'b1", "MASK 1'b0"))),
+            _call("judge_patch_guard", 3, filelist="files.f", allowed_rtl=["inc/opts.svh"],
+                  patch=patch_for(initial.replace("LIMIT 1'b1", "LIMIT 1'b0"))),
+            _call("judge_patch_guard", 4, filelist="files.f", allowed_rtl=["inc/opts.svh"],
+                  patch=patch_for(initial + f'{tick}include "../escape.svh"\n')),
+        ], workspace=Workspace(self.root))
+        verified = _result(responses[1])
+        self.assertEqual(verified["patch_guard"]["status"], "PASSED")
+        self.assertEqual(verified["evidence_level"], "L1_GUARD_PASSED")
+        self.assertIsInstance(verified["elapsed_s"], float)
+        self.assertEqual(_result(responses[2])["patch_guard"]["error"], "UNSAFE_RTL_TOKEN")
+        self.assertEqual(responses[3]["error"]["code"], -32602)
+        self.assertEqual(self.snapshot(), snapshot)
+
+    @unittest.skipUnless(has_pyslang() and has_pylibfst(), "AST and FST extras are required")
     def test_stdio_workspace_filelist_include_fst_verify_and_audit(self):
         tick = chr(96)
         source = ("module counter(input logic clk, rst_n, output logic [7:0] cnt);\n"

@@ -18,6 +18,7 @@ import argparse
 from contextlib import ExitStack
 import json
 from math import isfinite
+from time import perf_counter
 import os
 from pathlib import Path
 import re
@@ -29,7 +30,9 @@ from . import __version__
 from ._mcp_workspace import (
     Workspace, WorkspaceInputError, WorkspaceRtl, path_list, read_workspace_rtl, require_inline_directives,
 )
+from .chain_schema import CAUSAL_CHAIN_SCHEMA, validate_causal_chain
 from .chain_structure import _staged_source_root, has_pyslang
+from .chain_temporal import _resolve_unique_signal, open_waveform
 from .cli import _compute_unified_verdict, _evaluate_patch, _evaluate_rca, _extract_ranker_candidates
 from .mutation_audit import generate_rtl_mutants
 from .ranker import rank_candidates
@@ -37,7 +40,7 @@ from .ranker import rank_candidates
 
 _PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 _RTL = {"type": "object", "additionalProperties": {"type": "string"}, "minProperties": 1}
-_CHAIN = {"type": "object"}
+_CHAIN = CAUSAL_CHAIN_SCHEMA
 _TEXT = {"type": "string"}
 _AUDIT_FIELDS = {"rtl_sources": _RTL, "causal_chain": _CHAIN, "waveform_vcd": _TEXT}
 _TOOLS = {
@@ -63,6 +66,22 @@ _WAVE_FIELDS = {
     "waveform_paths": _STRINGS, "ref_waveform_paths": _STRINGS,
     "fsdb_index": _TEXT, "ref_fsdb_index": _TEXT,
 }
+_TIME = {"type": "number", "minimum": 0}
+_WAVE_PATH = {
+    "waveform_paths": {**_STRINGS, "minItems": 1}, "fsdb_index": _TEXT,
+    "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100},
+}
+_WAVE_TOOLS = {
+    "chipjudge_waveform_signals": (
+        "List matching hierarchical signal names from a workspace VCD, FST, or configured FSDB index.",
+        {**_WAVE_PATH, "keyword": _TEXT, "prefix": _TEXT}, (),
+    ),
+    "chipjudge_waveform_query": (
+        "Read a signal value at time_ns or its transitions in the inclusive start_ns to end_ns interval.",
+        {**_WAVE_PATH, "signal": {"type": "string", "minLength": 1},
+         "time_ns": _TIME, "start_ns": _TIME, "end_ns": _TIME}, ("signal",),
+    ),
+}
 _WORKSPACE_RTL = {
     "rtl_files": _STRINGS, "filelist": {"oneOf": [_TEXT, _STRINGS]},
     "include_dirs": _STRINGS, "defines": _STRINGS,
@@ -70,7 +89,7 @@ _WORKSPACE_RTL = {
 _WORKSPACE_PATCH = {"patch_path": _TEXT, "allowed_rtl": _STRINGS}
 _WORKSPACE_FIELDS = {
     "chipjudge_verify_rca": {**_WORKSPACE_RTL, **_WAVE_FIELDS},
-    "chipjudge_judge_patch_guard": {**_WORKSPACE_RTL, **_WAVE_FIELDS, **_WORKSPACE_PATCH},
+    "chipjudge_judge_patch_guard": {**_WORKSPACE_RTL, **_WORKSPACE_PATCH},
     "chipjudge_audit_public": {**_WORKSPACE_RTL, **_WAVE_FIELDS, **_WORKSPACE_PATCH},
     "chipjudge_list_mutants": {"source_path": _TEXT, "include_dirs": _STRINGS, "defines": _STRINGS},
 }
@@ -100,7 +119,7 @@ class _RpcError(Exception):
 
 
 def _tool_contract(name: str, workspace: Workspace | None) -> dict[str, Any]:
-    _, properties, required = _TOOLS[name]
+    _, properties, required = (_TOOLS | _WAVE_TOOLS)[name]
     alternatives = [key for key in required if workspace is not None and key in _ALTERNATIVES]
     contract = {
         "type": "object",
@@ -108,6 +127,13 @@ def _tool_contract(name: str, workspace: Workspace | None) -> dict[str, Any]:
         "required": [key for key in required if key not in alternatives],
         "additionalProperties": False,
     }
+    if name in _WAVE_TOOLS:
+        contract["oneOf"] = [{"required": ["waveform_paths"]}, {"required": ["fsdb_index"]}]
+        if name == "chipjudge_waveform_query":
+            contract["allOf"] = [{"oneOf": [
+                {"required": ["time_ns"], "not": {"anyOf": [{"required": ["start_ns"]}, {"required": ["end_ns"]}]}},
+                {"required": ["start_ns", "end_ns"], "not": {"required": ["time_ns"]}},
+            ]}]
     if alternatives:
         contract["allOf"] = [
             {"anyOf": [{"required": [choice]} for choice in _ALTERNATIVES[key]]} for key in alternatives
@@ -119,12 +145,14 @@ def _tools_list(workspace: Workspace | None) -> list[dict[str, Any]]:
     return [
         {"name": name, "description": description, "inputSchema": _tool_contract(name, workspace),
          "annotations": {"readOnlyHint": True, "openWorldHint": False}}
-        for name, (description, _, _) in _TOOLS.items()
+        for name, (description, _, _) in (_TOOLS | (_WAVE_TOOLS if workspace else {})).items()
     ]
 
 
 def _validate_arguments(name: str, args: Any, workspace: Workspace | None) -> dict[str, Any]:
-    if name not in _TOOLS:
+    if name in _WAVE_TOOLS and workspace is None:
+        raise _RpcError(-32602, "Waveform queries require starting chipjudge-mcp with --workspace")
+    if name not in _TOOLS and name not in _WAVE_TOOLS:
         raise _RpcError(-32602, "Unknown tool")
     if not isinstance(args, dict):
         raise _RpcError(-32602, "Tool arguments must be an object")
@@ -135,15 +163,20 @@ def _validate_arguments(name: str, args: Any, workspace: Workspace | None) -> di
     if not set(contract["required"]) <= args.keys() or not args.keys() <= properties.keys():
         raise _RpcError(-32602, "Tool arguments have missing or unexpected fields")
     for constraint in contract.get("allOf", []):
-        if not any(choice["required"][0] in args for choice in constraint["anyOf"]):
+        if "anyOf" in constraint and not any(choice["required"][0] in args for choice in constraint["anyOf"]):
             raise _RpcError(-32602, "Tool arguments are missing an input source")
     for first, second in _FRAGMENT_CONFLICTS:
         if first in args and second in args:
             raise _RpcError(-32602, f"Supply only one of {first} and {second}")
     types = {"object": dict, "string": str, "array": list, "integer": int}
     for key, value in args.items():
+        if key == "causal_chain":
+            continue  # Nested schema failures are MCP tool errors.
         if key == "filelist":
             path_list(value)
+        elif properties[key]["type"] == "number":
+            if type(value) not in (int, float) or value < 0 or (type(value) is float and not isfinite(value)):
+                raise _RpcError(-32602, f"{key} must be a finite nonnegative number")
         elif type(value) is not types[properties[key]["type"]]:
             raise _RpcError(-32602, f"Invalid type for {key}")
         elif workspace is not None and key in _WORKSPACE_KEYS and isinstance(value, list):
@@ -183,7 +216,7 @@ def _inline_patch_policy(_filename: str, text: str) -> None:
     require_inline_directives(text)
 
 
-def _workspace_cfg(args: dict[str, Any], workspace: Workspace, stage: Path) -> tuple[dict[str, Any], WorkspaceRtl]:
+def _workspace_cfg(args: dict[str, Any], workspace: Workspace, stage: Path) -> dict[str, Any]:
     paths = [workspace.path(name) for name in args.get("rtl_files", ())]
     paths_from_lists, includes, defines = workspace.filelists(path_list(args.get("filelist", [])))
     includes.extend(workspace.path(name, directory=True) for name in args.get("include_dirs", ()))
@@ -195,15 +228,18 @@ def _workspace_cfg(args: dict[str, Any], workspace: Workspace, stage: Path) -> t
         sources = {path.relative_to(workspace.root).as_posix(): read_workspace_rtl(path) for path in unique}
     if not sources:
         raise WorkspaceInputError("No RTL sources were provided")
-    allowed = list(sources)
+    rtl = staged.stage_sources(sources)
+    eligible = dict.fromkeys([*sources, *(name for name in sorted(staged.headers)
+                                         if Path(name).suffix.lower() in {".svh", ".vh"})])
+    allowed = list(eligible)
     if "allowed_rtl" in args:
         allowed = list(dict.fromkeys(workspace.path(name).relative_to(workspace.root).as_posix()
                                      for name in args["allowed_rtl"]))
-        if not set(allowed) <= sources.keys():
-            raise WorkspaceInputError("allowed_rtl must select from the staged RTL sources")
+        if not set(allowed) <= eligible.keys():
+            raise WorkspaceInputError("allowed_rtl must select staged RTL sources or included headers")
 
     cfg = {
-        "rtl_dir": stage, "rtl": staged.stage_sources(sources), "allowed_rtl": allowed,
+        "rtl_dir": stage, "rtl": rtl, "allowed_rtl": allowed, "stage_policy": staged.check_candidate,
         "include_dirs": staged.include_dirs, "defines": staged.defines,
         "waveform": workspace.waves(args.get("waveform_paths", [])),
         "ref_waveform": workspace.waves(args.get("ref_waveform_paths", [])),
@@ -214,17 +250,18 @@ def _workspace_cfg(args: dict[str, Any], workspace: Workspace, stage: Path) -> t
         cfg["waveform"] or cfg["fsdb_index"] or "waveform_vcd" in args
     ):
         raise WorkspaceInputError("A faulty waveform is required alongside the reference trace")
-    return cfg, staged
+    return cfg
 
 
 def _public_audit(name: str, args: dict[str, Any], workspace: Workspace | None) -> dict[str, Any]:
+    started = perf_counter()
     with TemporaryDirectory(prefix="chipjudge-mcp-") as folder, ExitStack() as stack:
         root = Path(folder).resolve()
         rtl_dir = root / "rtl"
         if workspace is not None and _WORKSPACE_KEYS & args.keys():
-            cfg, staged = _workspace_cfg(args, workspace, rtl_dir)
+            cfg = _workspace_cfg(args, workspace, rtl_dir)
             stack.enter_context(_staged_source_root(rtl_dir))
-            policy = staged.patch_policy
+            policy = None
         else:
             sources = args["rtl_sources"]
             paths = []
@@ -261,7 +298,7 @@ def _public_audit(name: str, args: dict[str, Any], workspace: Workspace | None) 
         result = _compute_unified_verdict(
             command=name.removeprefix("chipjudge_"), task_id="public", candidate_id="candidate",
             rca_verdict=rca, patch_guard=guard, patch_verdict=patch_verdict, signal_alignment=alignment,
-            raw_answer=answer, bundle_profile=None, validated_chain=chain, schema_error=schema_error, elapsed_s=0,
+            raw_answer=answer, bundle_profile=None, validated_chain=chain, schema_error=schema_error, elapsed_s=round(perf_counter() - started, 3),
         )
         return _redact_paths(result, root, workspace.root, Path(gettempdir()).resolve()) if workspace else result
 
@@ -297,13 +334,59 @@ def _list_mutants(args: dict[str, Any], workspace: Workspace | None) -> dict[str
     return _redact_paths(result, workspace.root) if workspace else result
 
 
+def _inspect_waveform(name: str, args: dict[str, Any], workspace: Workspace) -> dict[str, Any]:
+    paths = args.get("waveform_paths", [])
+    if bool(paths) == ("fsdb_index" in args) or ("waveform_paths" in args and not paths):
+        raise WorkspaceInputError("Provide nonempty waveform_paths or fsdb_index")
+    limit = args.get("limit", 100)
+    if not 1 <= limit <= 1000:
+        raise WorkspaceInputError("limit must be between 1 and 1000")
+    query = name == "chipjudge_waveform_query"
+    if query:
+        points = args.keys() & {"time_ns", "start_ns", "end_ns"}
+        if points not in ({"time_ns"}, {"start_ns", "end_ns"}) or not args["signal"].strip():
+            raise WorkspaceInputError("Provide signal and time_ns or an inclusive start_ns/end_ns pair")
+        if "start_ns" in args and args["start_ns"] > args["end_ns"]:
+            raise WorkspaceInputError("start_ns must not exceed end_ns")
+
+    with (workspace.fsdb(args["fsdb_index"]) if "fsdb_index" in args
+          else open_waveform(workspace.waves(paths))) as wave:
+        if not query:
+            prefix = args.get("prefix", "")
+            keyword = args.get("keyword", "").casefold()
+            signals = sorted(p for p in wave.all_signals() if p.startswith(prefix) and keyword in p.casefold())
+            return {"signals": signals[:limit], "total": len(signals), "truncated": len(signals) > limit}
+        path, error = _resolve_unique_signal(wave, args["signal"], prefer_dut_wrapper=False)
+        if error is not None:
+            raise WorkspaceInputError(error)
+        if "time_ns" in args:
+            point = args["time_ns"]
+            return {"signal": path, "time_ns": point, "value": wave.value_at(path, point)}
+        start, end = args["start_ns"], args["end_ns"]
+        changes = wave.transitions(path, start, end)
+        return {
+            "signal": path, "start_ns": start, "end_ns": end,
+            "transitions": [{"time_ns": int(t) if t == int(t) else float(t), "value": value}
+                            for t, value in changes[:limit]],
+            "total": len(changes), "truncated": len(changes) > limit,
+        }
+
+
 def _call_tool(params: dict[str, Any], workspace: Workspace | None) -> dict[str, Any]:
     name = params.get("name")
     if not isinstance(name, str) or not params.keys() <= {"name", "arguments", "_meta"}:
         raise _RpcError(-32602, "Expected a tool name and arguments")
     try:
         args = _validate_arguments(name, params.get("arguments", {}), workspace)
-        if name == "chipjudge_rank":
+        if "causal_chain" in args:
+            try:
+                validate_causal_chain(args["causal_chain"])
+            except ValueError as exc:
+                message = _redact_paths(str(exc), workspace.root) if workspace else str(exc)
+                return {"isError": True, "content": [{"type": "text", "text": message}]}
+        if name in _WAVE_TOOLS:
+            result = _redact_paths(_inspect_waveform(name, args, workspace), workspace.root)
+        elif name == "chipjudge_rank":
             result = rank_candidates(_extract_ranker_candidates(args["candidates"], "public"))
             if workspace is not None:
                 result = _redact_paths(result, workspace.root, Path(gettempdir()).resolve())
@@ -312,7 +395,8 @@ def _call_tool(params: dict[str, Any], workspace: Workspace | None) -> dict[str,
         else:
             result = _public_audit(name, args, workspace)
     except WorkspaceInputError as exc:
-        raise _RpcError(-32602, str(exc)) from None
+        message = _redact_paths(str(exc), workspace.root) if workspace else str(exc)
+        raise _RpcError(-32602, message) from None
     except _MissingAst:
         return {"isError": True, "content": [
             {"type": "text", "text": 'AST support requires pyslang. Run pip install "chipjudge[ast]".'},

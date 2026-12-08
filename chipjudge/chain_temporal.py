@@ -583,6 +583,8 @@ def _resolve_unique_signal(
     backend: WaveformBackend,
     signal: str,
     module: str | None = None,
+    *,
+    prefer_dut_wrapper: bool = True,
 ) -> tuple[str | None, str | None]:
     matches = backend.resolve_signal(signal, module=module)
     if not matches:
@@ -595,7 +597,7 @@ def _resolve_unique_signal(
         # Prefer DUT-scoped path (deeper hierarchy) over top-level TB wrapper alias.
         return max(matches, key=lambda p: (p.count("."), p)), None
     # Disambiguate ``tb.sig`` vs ``tb.dut.sig`` when module is not the top-level TB wrapper.
-    if len(matches) == 2:
+    if prefer_dut_wrapper and len(matches) == 2:
         by_depth = sorted(matches, key=lambda p: p.count("."))
         top_parts = by_depth[0].split(".")
         sub_parts = by_depth[1].split(".")
@@ -608,7 +610,8 @@ def _resolve_unique_signal(
         ):
             return by_depth[1], None
     # Multiple distinct scopes: fail closed unless disambiguated.
-    return None, f"WAVEFORM_SIGNAL_AMBIGUOUS:{signal}->{matches[:4]}"
+    candidates = ", ".join(matches[:6])
+    return None, f"WAVEFORM_SIGNAL_AMBIGUOUS:{signal}; candidates: {candidates}"
 
 
 def verify_causal_chain_temporal(
