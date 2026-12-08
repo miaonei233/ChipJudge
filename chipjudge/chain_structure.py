@@ -437,6 +437,13 @@ class SignalDependencyGraph:
         default_factory=lambda: defaultdict(dict), repr=False,
     )
 
+    def waveform_instance_names(self) -> dict[str, set[str]]:
+        """Map module types to instance names that can appear in waveform paths."""
+        names: dict[str, set[str]] = defaultdict(set)
+        for _, instance, module in self.instances:
+            names[module].add(instance)
+        return dict(names)
+
     def add_edge(self, edge: SignalEdge) -> None:
         if edge.src == edge.dst and edge.edge_kind == "combinational":
             return
@@ -1226,29 +1233,48 @@ def verify_driver_ownership(
             **({"driver_nodes": [list(node) for node in sorted(driver_nodes)]} if driver_nodes else {}),
             "matched_assignments": [
                 {
-                    "module": r.module,
-                    "source": r.source,
-                    "line_start": r.line_start,
-                    "line_end": r.line_end,
-                    "edge_kind": r.edge_kind,
-                    "lhs_signals": list(r.lhs_signals),
+                    "module": module,
+                    "source": source,
+                    "line_start": start,
+                    "line_end": end,
+                    "edge_kind": kind,
+                    "lhs_signals": list(lhs),
                 }
-                for r in writers
+                for module, source, start, end, kind, lhs in dict.fromkeys(
+                    (r.module, r.source, r.line_start, r.line_end, r.edge_kind, r.lhs_signals) for r in writers
+                )
             ],
         }
-    opaque_matches = [
-        instance for instance in graph.opaque_instances
-        if (mod is None or instance.parent_mod == mod)
-        and _source_matches(graph.module_sources[instance.parent_mod], src)
-        and instance.line_start <= lstart <= lend <= instance.line_end
-        and any(_signal_matches(signal, bare_sig)
-                for port in instance.connections for signal in port.writable_signals)
-    ]
-    if opaque_matches:
+    opaque_bindings = []
+    for instance in graph.opaque_instances:
+        parent = instance.parent_mod
+        if (mod not in (None, parent, instance.child_mod)
+                or not _source_matches(graph.module_sources[parent], src)
+                or not instance.line_start <= lstart <= lend <= instance.line_end):
+            continue
+        target = re.sub(r"\[\d+(?::\d+)?\]", "", bare_sig)
+        for index, port in enumerate(instance.connections):
+            if not port.line_start or not (port.reference or port.signals):
+                continue
+            at_port = port.line_start <= lend and port.line_end >= lstart
+            port_aliases = {port.name, f"{instance.inst_name}.{port.name}", f"{instance.child_mod}.{port.name}"}
+            at_instance = lstart == instance.line_start and target in port.writable_signals
+            port_matches = bool(port.name) and (target in port_aliases or any(
+                sig.endswith("." + item) for item in port_aliases if item and "." in item
+            ))
+            if at_instance or (at_port and (target in port.signals or port_matches)):
+                opaque_bindings.append({
+                    "parent_module": parent, "module": instance.child_mod, "instance": instance.inst_name,
+                    "port": port.name or None, "port_index": index if port.name == "" else None,
+                    "parent_signals": sorted(port.signals), "source": graph.module_sources[parent],
+                    "line_start": port.line_start, "line_end": port.line_end,
+                })
+    if opaque_bindings:
         return {
             "status": "UNVERIFIED_STRUCTURE",
             "reason": "DRIVER_IN_OPAQUE_SUBMODULE",
-            "opaque_modules": sorted({instance.child_mod for instance in opaque_matches}),
+            "opaque_modules": sorted({b["module"] for b in opaque_bindings}),
+            "opaque_bindings": opaque_bindings,
         }
     readers = [
         rec for rec in overlapping
@@ -1447,16 +1473,36 @@ def verify_causal_chain_structure(
     causal_chain: dict[str, Any],
 ) -> dict[str, Any]:
     """Run full Engine 1 static structural verification over a validated ``causal_chain``."""
+    if causal_chain.get("diagnosis_mode") == "non_rtl":
+        return {"status": "UNVERIFIED_STRUCTURE", "reason": "NON_RTL_OBSERVATION_REQUIRES_WAVEFORM"}
     driver_check = verify_driver_ownership(graph, causal_chain["faulty_driver"])
-    if driver_check["status"] != "SUPPORTED":
-        return {
-            "status": driver_check["status"],
-            "reason": driver_check["reason"],
-            "driver_check": driver_check,
-            "hop_checks": [],
-            "failed_hop_index": None,
+    secondary_checks = [verify_driver_ownership(graph, driver) for driver in causal_chain.get("secondary_drivers", ())]
+    checks = [driver_check, *secondary_checks]
+    failed = next((check for status in ("CONTRADICTED", "UNVERIFIED_STRUCTURE")
+                   for check in checks if check["status"] == status), None)
+    if failed is not None:
+        result = {
+            "status": failed["status"], "reason": failed["reason"], "driver_check": driver_check,
+            "hop_checks": [], "failed_hop_index": None,
         }
+    else:
+        result = _verify_owned_causal_chain(graph, causal_chain, driver_check)
+    if secondary_checks:
+        result["secondary_driver_checks"] = secondary_checks
+    return result
 
+
+def _driver_nodes(graph: SignalDependencyGraph, driver: dict[str, Any], check: dict[str, Any]) -> list[tuple[str, str]]:
+    if check.get("driver_nodes"):
+        return [tuple(node) for node in check["driver_nodes"]]
+    modules = {record["module"] for record in check.get("matched_assignments", ())}
+    return [node for node in graph.resolve_nodes(driver["driven_signal"], module=driver.get("module"))
+            if node[0] in modules]
+
+
+def _verify_owned_causal_chain(
+    graph: SignalDependencyGraph, causal_chain: dict[str, Any], driver_check: dict[str, Any],
+) -> dict[str, Any]:
     hops = causal_chain.get("hops", [])
     hop_checks: list[dict[str, Any]] = []
     for idx, hop in enumerate(hops):
@@ -1474,12 +1520,8 @@ def verify_causal_chain_structure(
     # Verify chain endpoints link faulty_driver -> first hop and last hop -> violation.
     fd = causal_chain["faulty_driver"]
     viol = causal_chain["violation"]
-    driver_modules = {record["module"] for record in driver_check["matched_assignments"]}
-    fd_nodes = [node for node in graph.resolve_nodes(fd["driven_signal"], module=fd.get("module"))
-                if node[0] in driver_modules]
+    fd_nodes = _driver_nodes(graph, fd, driver_check)
     anchored_nodes = driver_check.get("driver_nodes")
-    if anchored_nodes:
-        fd_nodes = [tuple(node) for node in anchored_nodes]
     viol_nodes = graph.resolve_nodes(viol["signal"], module=viol.get("module"))
 
     if hops:
@@ -1633,8 +1675,27 @@ def verify_patch_signal_alignment(
 
     # Build target nodes: faulty_driver, all hop signals, violation, and optional fix_anchor.
     target_nodes: list[tuple[str, str]] = []
-    fd = causal_chain["faulty_driver"]
-    target_nodes.extend(graph.resolve_nodes(fd["driven_signal"], module=fd.get("module")))
+    drivers = [causal_chain["faulty_driver"], *causal_chain.get("secondary_drivers", ())]
+    if len(drivers) > 1:
+        driver_nodes = [_driver_nodes(graph, driver, verify_driver_ownership(graph, driver)) for driver in drivers]
+    else:
+        driver_nodes = [graph.resolve_nodes(drivers[0]["driven_signal"], module=drivers[0].get("module"))]
+    for nodes in driver_nodes:
+        target_nodes.extend(nodes)
+    if len(drivers) > 1:
+        unaligned = []
+        for index, (driver, nodes) in enumerate(zip(drivers, driver_nodes)):
+            driver_mods = {m for m, _ in nodes}
+            if driver.get("module"):
+                driver_mods.add(driver["module"])
+            local_mods = [node for node in mod_nodes if node[0] in driver_mods]
+            if not (set(mod_nodes) & set(nodes)) and not (
+                local_mods and _find_reachability(graph, local_mods, nodes)["reachable"]
+            ):
+                unaligned.append(index)
+        if unaligned:
+            return {"status": "UNVERIFIED", "reason": "JOINT_DRIVER_ALIGNMENT_INCOMPLETE",
+                    "unaligned_driver_indices": unaligned}
     for hop in causal_chain.get("hops", []):
         target_nodes.extend(graph.resolve_nodes(hop["from_signal"], module=hop.get("from_module")))
         target_nodes.extend(graph.resolve_nodes(hop["to_signal"], module=hop.get("to_module")))

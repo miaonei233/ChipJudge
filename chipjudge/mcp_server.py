@@ -43,16 +43,20 @@ _PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 _RTL = {"type": "object", "additionalProperties": {"type": "string"}, "minProperties": 1}
 _CHAIN = CAUSAL_CHAIN_SCHEMA
 _TEXT = {"type": "string"}
-_AUDIT_FIELDS = {"rtl_sources": _RTL, "causal_chain": _CHAIN, "waveform_vcd": _TEXT}
+_AUDIT_FIELDS = {
+    "rtl_sources": _RTL, "causal_chain": _CHAIN, "root_cause": _TEXT,
+    "waveform_vcd": {**_TEXT, "description": "Inline VCD text. Workspace mode also supports native FST and FSDB."},
+}
+_CHAIN_TOOLS = {"chipjudge_verify_rca", "chipjudge_audit_public"}
 _TOOLS = {
     "chipjudge_verify_rca": (
-        "Verify a causal chain using public RTL and optional VCD text.",
+        "Verify a causal chain using RTL and VCD / FST / FSDB waveform evidence, or replay non-RTL observations.",
         _AUDIT_FIELDS, ("rtl_sources", "causal_chain")),
     "chipjudge_judge_patch_guard": (
         "Run the static patch guard on submitted public RTL and a unified diff.",
         {"rtl_sources": _RTL, "patch": _TEXT}, ("rtl_sources", "patch")),
     "chipjudge_audit_public": (
-        "Audit a public causal chain and patch with static checks and optional VCD replay.",
+        "Audit a public causal chain and patch with static checks and VCD / FST / FSDB replay, or replay non-RTL observations.",
         {**_AUDIT_FIELDS, "patch": _TEXT}, ("rtl_sources", "causal_chain", "patch")),
     "chipjudge_rank": (
         "Rank submitted audit results or structured candidates deterministically.",
@@ -64,21 +68,23 @@ _TOOLS = {
 }
 _STRINGS = {"type": "array", "items": _TEXT}
 _WAVE_FIELDS = {
-    "waveform_paths": _STRINGS, "ref_waveform_paths": _STRINGS,
-    "fsdb_index": _TEXT, "ref_fsdb_index": _TEXT,
+    "waveform_paths": {**_STRINGS, "description": "Workspace VCD or FST waveform paths"},
+    "ref_waveform_paths": {**_STRINGS, "description": "Reference VCD or FST waveform paths"},
+    "fsdb_index": {**_TEXT, "description": "Workspace FSDB index using the configured reader"},
+    "ref_fsdb_index": {**_TEXT, "description": "Reference workspace FSDB index"},
 }
 _TIME = {"type": "number", "minimum": 0}
 _WAVE_PATH = {
-    "waveform_paths": {**_STRINGS, "minItems": 1}, "fsdb_index": _TEXT,
+    "waveform_paths": {**_WAVE_FIELDS["waveform_paths"], "minItems": 1}, "fsdb_index": _WAVE_FIELDS["fsdb_index"],
     "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100},
 }
 _WAVE_TOOLS = {
     "chipjudge_waveform_signals": (
-        "List matching hierarchical signal names from a workspace VCD, FST, or configured FSDB index.",
+        "List matching hierarchical signal names from workspace VCD / FST / FSDB waveforms.",
         {**_WAVE_PATH, "keyword": _TEXT, "prefix": _TEXT}, (),
     ),
     "chipjudge_waveform_query": (
-        "Read a signal value at time_ns or its transitions in the inclusive start_ns to end_ns interval.",
+        "Read VCD / FST / FSDB signal samples or transitions with binary and optional unsigned/hexadecimal values.",
         {**_WAVE_PATH, "signal": {"type": "string", "minLength": 1},
          "time_ns": _TIME, "start_ns": _TIME, "end_ns": _TIME}, ("signal",),
     ),
@@ -139,6 +145,17 @@ def _tool_contract(name: str, workspace: Workspace | None) -> dict[str, Any]:
         contract["allOf"] = [
             {"anyOf": [{"required": [choice]} for choice in _ALTERNATIVES[key]]} for key in alternatives
         ]
+    if name in _CHAIN_TOOLS:
+        rtl_requirements = {"required": [key for key in contract["required"] if key != "causal_chain"]}
+        if "allOf" in contract:
+            rtl_requirements["allOf"] = contract.pop("allOf")
+        contract.update({
+            "required": ["causal_chain"],
+            "if": {"properties": {"causal_chain": {
+                "properties": {"diagnosis_mode": {"const": "non_rtl"}}, "required": ["diagnosis_mode"],
+            }}},
+            "else": rtl_requirements,
+        })
     return contract
 
 
@@ -163,7 +180,12 @@ def _validate_arguments(name: str, args: Any, workspace: Workspace | None) -> di
     properties = contract["properties"]
     if not set(contract["required"]) <= args.keys() or not args.keys() <= properties.keys():
         raise _RpcError(-32602, "Tool arguments have missing or unexpected fields")
-    for constraint in contract.get("allOf", []):
+    chain = args.get("causal_chain")
+    non_rtl = isinstance(chain, dict) and chain.get("diagnosis_mode") == "non_rtl"
+    requirements = contract.get("else", contract) if not non_rtl else contract
+    if not set(requirements.get("required", ())) <= args.keys():
+        raise _RpcError(-32602, "Tool arguments are missing an input source")
+    for constraint in requirements.get("allOf", []):
         if "anyOf" in constraint and not any(choice["required"][0] in args for choice in constraint["anyOf"]):
             raise _RpcError(-32602, "Tool arguments are missing an input source")
     for first, second in _FRAGMENT_CONFLICTS:
@@ -213,11 +235,11 @@ def _redact_paths(value: Any, *roots: Path) -> Any:
     return scrub(value)
 
 
-def _inline_patch_policy(_filename: str, text: str) -> None:
-    require_inline_directives(text)
+def _inline_patch_policy(filename: str, text: str) -> None:
+    require_inline_directives(text, name=filename)
 
 
-def _workspace_cfg(args: dict[str, Any], workspace: Workspace, stage: Path) -> dict[str, Any]:
+def _workspace_cfg(args: dict[str, Any], workspace: Workspace, stage: Path, *, require_rtl: bool) -> dict[str, Any]:
     paths = [workspace.path(name) for name in args.get("rtl_files", ())]
     paths_from_lists, includes, defines = workspace.filelists(path_list(args.get("filelist", [])))
     includes.extend(workspace.path(name, directory=True) for name in args.get("include_dirs", ()))
@@ -227,7 +249,7 @@ def _workspace_cfg(args: dict[str, Any], workspace: Workspace, stage: Path) -> d
     if sources is None:
         unique = dict.fromkeys([*paths, *paths_from_lists])
         sources = {path.relative_to(workspace.root).as_posix(): read_workspace_rtl(path) for path in unique}
-    if not sources:
+    if not sources and require_rtl:
         raise WorkspaceInputError("No RTL sources were provided")
     rtl = [path for path in staged.stage_sources(sources) if not is_rtl_header(path)]
     eligible = dict.fromkeys([*sources, *(name for name in sorted(staged.headers)
@@ -256,18 +278,19 @@ def _workspace_cfg(args: dict[str, Any], workspace: Workspace, stage: Path) -> d
 
 def _public_audit(name: str, args: dict[str, Any], workspace: Workspace | None) -> dict[str, Any]:
     started = perf_counter()
+    non_rtl = (args.get("causal_chain") or {}).get("diagnosis_mode") == "non_rtl"
     with TemporaryDirectory(prefix="chipjudge-mcp-") as folder, ExitStack() as stack:
         root = Path(folder).resolve()
         rtl_dir = root / "rtl"
         if workspace is not None and _WORKSPACE_KEYS & args.keys():
-            cfg = _workspace_cfg(args, workspace, rtl_dir)
+            cfg = _workspace_cfg(args, workspace, rtl_dir, require_rtl=not non_rtl)
             stack.enter_context(_staged_source_root(rtl_dir))
             policy = None
         else:
-            sources = args["rtl_sources"]
+            sources = args.get("rtl_sources", {})
             paths = []
             for filename, text in sources.items():
-                require_inline_directives(text)
+                require_inline_directives(text, name=filename)
                 path = rtl_dir / filename
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with path.open("xb") as output:
@@ -275,7 +298,7 @@ def _public_audit(name: str, args: dict[str, Any], workspace: Workspace | None) 
                 paths.append(path)
             cfg = {"rtl_dir": rtl_dir, "rtl": paths, "allowed_rtl": list(sources), "waveform": []}
             policy = _inline_patch_policy
-        if not has_pyslang():
+        if not non_rtl and not has_pyslang():
             raise _MissingAst
 
         if "waveform_vcd" in args:
@@ -289,7 +312,7 @@ def _public_audit(name: str, args: dict[str, Any], workspace: Workspace | None) 
                 patch.write_bytes(workspace.path(args["patch_path"]).read_bytes())
             else:
                 patch.write_bytes(args["patch"].encode("utf-8"))
-        answer = {"causal_chain": args["causal_chain"]} if "causal_chain" in args else None
+        answer = {key: args[key] for key in ("causal_chain", "root_cause") if key in args} or None
         rca, graph, chain, schema_error = _evaluate_rca(answer, None, cfg)
         guard, patch_verdict, alignment = _evaluate_patch(
             patch, cfg, guard_only=True, graph=graph, validated_chain=chain, require_valid_syntax=True,
@@ -330,11 +353,19 @@ def _list_mutants(args: dict[str, Any], workspace: Workspace | None) -> dict[str
                 )
             return _redact_paths({"mutants": mutants}, root, workspace.root)
 
-    require_inline_directives(args["source_text"])
+    require_inline_directives(args["source_text"], name=args.get("filename", "rtl.sv"))
     if not has_pyslang():
         raise _MissingAst
     result = {"mutants": generate_rtl_mutants(**args)}
     return _redact_paths(result, workspace.root) if workspace else result
+
+
+def _waveform_value(value: str | None) -> dict[str, Any]:
+    fields: dict[str, Any] = {"value": value}
+    if value is not None and re.fullmatch(r"[01]{2,}", value):
+        number = int(value, 2)
+        fields.update({"value_uint": number, "value_hex": f"0x{number:0{(len(value)+3)//4}x}"})
+    return fields
 
 
 def _inspect_waveform(name: str, args: dict[str, Any], workspace: Workspace) -> dict[str, Any]:
@@ -366,13 +397,13 @@ def _inspect_waveform(name: str, args: dict[str, Any], workspace: Workspace) -> 
             raise WorkspaceInputError(error)
         if "time_ns" in args:
             point = args["time_ns"]
-            return {**hints, "signal": path, "time_ns": point, "value": wave.value_at(path, point)}
+            return {**hints, "signal": path, "time_ns": point, **_waveform_value(wave.value_at(path, point))}
         start, end = args["start_ns"], args["end_ns"]
         changes = wave.transitions(path, start, end)
         return {
             **hints,
             "signal": path, "start_ns": start, "end_ns": end,
-            "transitions": [{"time_ns": int(t) if t == int(t) else float(t), "value": value}
+            "transitions": [{"time_ns": int(t) if t == int(t) else float(t), **_waveform_value(value)}
                             for t, value in changes[:limit]],
             "total": len(changes), "truncated": len(changes) > limit,
         }

@@ -22,6 +22,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 from tempfile import TemporaryDirectory
 from typing import Any
 
@@ -226,6 +227,53 @@ def _select_mutants(
     return mutants
 
 
+def _simulation_data(
+    root: Path, files: Sequence[str | Path], directories: Sequence[str | Path],
+) -> dict[str, bytes]:
+    """Snapshot contained regular files without following symbolic links or junctions."""
+    root = root.resolve()
+    result: dict[str, bytes] = {}
+
+    def checked(path: Path):
+        if not path.is_relative_to(root):
+            raise ValueError("Simulation data path lies outside the data root")
+        try:
+            info = path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            raise ValueError(f"Simulation data path not found: {path.relative_to(root).as_posix()}") from None
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError(f"Simulation data links are not allowed: {path.relative_to(root).as_posix()}")
+        return info
+
+    def collect(path: Path, directory: bool) -> None:
+        info = checked(path)
+        if directory and stat.S_ISDIR(info.st_mode):
+            for entry in sorted(path.iterdir()):
+                collect(entry, stat.S_ISDIR(checked(entry).st_mode))
+        elif not directory and stat.S_ISREG(info.st_mode):
+            name = _relative_name(path.relative_to(root).as_posix())
+            if name not in result:
+                try:
+                    result[name] = path.read_bytes()
+                except OSError:
+                    raise ValueError(f"Could not read simulation data file: {name}") from None
+        else:
+            kind = "directory" if directory else "regular file"
+            raise ValueError(f"Expected a simulation data {kind}: {path.relative_to(root).as_posix()}")
+
+    for paths, directory in ((files, False), (directories, True)):
+        for raw in paths:
+            path = root / Path(raw)
+            if not path.is_relative_to(root) or path == root or ".." in path.parts:
+                raise ValueError("Simulation data must be a file or subdirectory inside the data root")
+            for parent in reversed(path.parents):
+                if parent != root and parent.is_relative_to(root):
+                    checked(parent)
+            collect(path, directory)
+    return result
+
+
 def audit_testbench(
     rtl_sources: Mapping[str, str] | Sequence[tuple[str, str] | str | Path],
     runner: Runner,
@@ -235,14 +283,28 @@ def audit_testbench(
     min_kill_rate: float = 0.8,
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
+    data_files: Sequence[str | Path] = (),
+    data_dirs: Sequence[str | Path] = (),
+    data_root: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Run a pristine baseline and one fresh workspace per variant."""
+    """Run isolated baseline and mutant workspaces with identical data snapshots."""
     _check_limit(max_mutants)
     if not 0 <= min_kill_rate <= 1:
         raise ValueError("min_kill_rate must be between 0 and 1")
     sources = _source_texts(rtl_sources)
     if not sources:
         raise ValueError("No RTL sources were provided")
+    data = _simulation_data(Path(data_root) if data_root is not None else Path.cwd(), data_files, data_dirs)
+    # Reject file and directory collisions, including case-insensitive Windows paths.
+    rtl_names = {os.path.normcase(name): name for name in sources}
+    data_names = {os.path.normcase(name): name for name in data}
+    all_names = rtl_names.keys() | data_names.keys()
+    if (rtl_names.keys() & data_names.keys() or len(data_names) != len(data)
+            or any(os.path.normcase(parent.as_posix()) in all_names
+                   for name in data for parent in PurePosixPath(name).parents)
+            or any(os.path.normcase(parent.as_posix()) in data_names
+                   for name in sources for parent in PurePosixPath(name).parents)):
+        raise ValueError("Simulation data paths collide with staged files")
 
     def run(mutant: Mapping[str, Any] | None = None) -> dict[str, Any]:
         with TemporaryDirectory(prefix="chipjudge-tb-") as directory:
@@ -250,8 +312,12 @@ def audit_testbench(
             for name, text in sources.items():
                 path = work / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                data = mutant["mutated_source"] if mutant is not None and name == mutant["source"] else text
-                path.write_bytes(data.encode("utf-8"))
+                contents = mutant["mutated_source"] if mutant is not None and name == mutant["source"] else text
+                path.write_bytes(contents.encode("utf-8"))
+            for name, contents in data.items():
+                path = work / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(contents)
             outcome = runner(work)
         if not isinstance(outcome, dict) or outcome.get("status") not in _RUNNER_OUTCOMES:
             raise ValueError("Runner returned an invalid outcome")

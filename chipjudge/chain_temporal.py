@@ -32,7 +32,7 @@ import os
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 try:
     import pylibfst
@@ -637,7 +637,36 @@ def _resolve_unique_signal(
     module: str | None = None,
     *,
     prefer_dut_wrapper: bool = True,
+    instance_names: Mapping[str, set[str]] | None = None,
 ) -> tuple[str | None, str | None]:
+    def ambiguity(matches):
+        return None, f"WAVEFORM_SIGNAL_AMBIGUOUS:{signal}; candidates: {', '.join(matches)}"
+
+    names = (instance_names or {}).get(module or "", ())
+    if names:
+        unscoped = backend.resolve_signal(signal)
+        indexed = re.compile(r"\[\d+(?::\d+)?\]$")
+        if len(unscoped) > 1:
+            owners: dict[str, set[str]] = {}
+            for module_type, group in instance_names.items():
+                for name in group:
+                    owners.setdefault(name, set()).add(module_type)
+            target = _canonical_path(signal)
+            filtered = []
+            for path in unscoped:
+                scopes = path.removesuffix("." + target).split(".") if path.endswith("." + target) else path.split(".")[:-1]
+                stem = [indexed.sub("", scope) for scope in scopes]
+                nearest = next((scope for scope in reversed(stem) if scope in owners), None)
+                if owners.get(nearest) == {module}:
+                    filtered.append(path)
+            if len(filtered) > 1:
+                return ambiguity(filtered)
+            if filtered:
+                return filtered[0], None
+            # A known module with multiple unresolved matches cannot safely use
+            # the pre-existing substring or wrapper heuristics.
+            return ambiguity(unscoped[:6])
+
     matches = backend.resolve_signal(signal, module=module)
     if not matches:
         return None, f"WAVEFORM_SIGNAL_NOT_FOUND:{signal}"
@@ -662,8 +691,34 @@ def _resolve_unique_signal(
         ):
             return by_depth[1], None
     # Multiple distinct scopes: fail closed unless disambiguated.
-    candidates = ", ".join(matches[:6])
-    return None, f"WAVEFORM_SIGNAL_AMBIGUOUS:{signal}; candidates: {candidates}"
+    return ambiguity(matches[:6])
+
+
+def _verify_observations(backend, chain, instance_names) -> dict[str, Any]:
+    points = []
+    violation = chain["violation"]
+    observations = [*chain.get("temporal", ()), {**violation, "value": violation["actual"]}]
+    for index, point in enumerate(observations):
+        path, error = _resolve_unique_signal(
+            backend, point["signal"], module=point.get("module"), instance_names=instance_names,
+        )
+        if error:
+            return {"status": "INSUFFICIENT_EVIDENCE", "reason": error, "replayed_points": points}
+        observed = backend.value_at(path, point["time_ns"])
+        if observed is None:
+            return {"status": "INSUFFICIENT_EVIDENCE", "reason": "OBSERVATION_TIME_OUT_OF_WAVEFORM_BOUNDS",
+                    "replayed_points": points}
+        matched = values_match(point["value"], observed)
+        points.append({
+            "role": "violation" if index == len(observations) - 1 else f"temporal[{index}]",
+            "path": path, "time_ns": point["time_ns"], "claimed": point["value"], "observed": observed,
+            "matched": matched,
+        })
+        if not matched:
+            return {"status": "CONTRADICTED", "reason": "NON_RTL_OBSERVATION_VALUE_MISMATCH",
+                    "replayed_points": points}
+    return {"status": "SUPPORTED", "reason": "NON_RTL_OBSERVATION_VERIFIED", "replayed_points": points,
+            "replayed_count": len(points)}
 
 
 def verify_causal_chain_temporal(
@@ -671,8 +726,11 @@ def verify_causal_chain_temporal(
     causal_chain: dict[str, Any],
     *,
     ref_backend: WaveformBackend | None = None,
+    instance_names: Mapping[str, set[str]] | None = None,
 ) -> dict[str, Any]:
     """Verify dynamic waveform values, physical time monotonicity, and optional ref counter-causality."""
+    if causal_chain.get("diagnosis_mode") == "non_rtl":
+        return _verify_observations(backend, causal_chain, instance_names)
     replayed_points: list[dict[str, Any]] = []
     hop_results: list[dict[str, Any]] = []
     earliest_cause_t: Decimal | None = None
@@ -685,7 +743,7 @@ def verify_causal_chain_temporal(
         t = _to_decimal_ns(cond["time_ns"])
         if earliest_cause_t is None or t < earliest_cause_t:
             earliest_cause_t = t
-        wpath, err = _resolve_unique_signal(backend, cond["signal"], module=cond.get("module"))
+        wpath, err = _resolve_unique_signal(backend, cond["signal"], module=cond.get("module"), instance_names=instance_names)
         if err or wpath is None:
             return {
                 "status": "INSUFFICIENT_EVIDENCE",
@@ -778,7 +836,7 @@ def verify_causal_chain_temporal(
 
         # Replay from_signal @ from_time_ns if both value and time are claimed.
         if ft is not None and "from_value" in hop:
-            wpath, err = _resolve_unique_signal(backend, hop["from_signal"], module=hop.get("from_module"))
+            wpath, err = _resolve_unique_signal(backend, hop["from_signal"], module=hop.get("from_module"), instance_names=instance_names)
             if err or wpath is None:
                 return {
                     "status": "INSUFFICIENT_EVIDENCE",
@@ -819,7 +877,7 @@ def verify_causal_chain_temporal(
 
         # Replay to_signal @ to_time_ns if both value and time are claimed.
         if tt is not None and "to_value" in hop:
-            wpath, err = _resolve_unique_signal(backend, hop["to_signal"], module=hop.get("to_module"))
+            wpath, err = _resolve_unique_signal(backend, hop["to_signal"], module=hop.get("to_module"), instance_names=instance_names)
             if err or wpath is None:
                 return {
                     "status": "INSUFFICIENT_EVIDENCE",
@@ -904,7 +962,7 @@ def verify_causal_chain_temporal(
                 "replayed_points": replayed_points,
                 "hop_results": hop_results,
             }
-        wpath, err = _resolve_unique_signal(backend, viol["signal"], module=viol.get("module"))
+        wpath, err = _resolve_unique_signal(backend, viol["signal"], module=viol.get("module"), instance_names=instance_names)
         if err or wpath is None:
             return {
                 "status": "INSUFFICIENT_EVIDENCE",
@@ -966,7 +1024,7 @@ def verify_causal_chain_temporal(
     # 4. Optional reference-vs-faulty counter-causality check (catches SYMPTOM_AS_CAUSE).
     divergence: dict[str, Any] | None = None
     if ref_backend is not None and viol_path is not None:
-        ref_path, _ref_err = _resolve_unique_signal(ref_backend, viol["signal"], module=viol.get("module"))
+        ref_path, _ref_err = _resolve_unique_signal(ref_backend, viol["signal"], module=viol.get("module"), instance_names=instance_names)
         if ref_path is not None and ref_path == viol_path:
             divergence = first_divergence_ns(ref_backend, backend, viol_path)
             if divergence is not None and earliest_cause_t is not None:

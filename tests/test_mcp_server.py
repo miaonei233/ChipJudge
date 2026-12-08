@@ -112,7 +112,10 @@ class McpServerTests(unittest.TestCase):
         tools = {tool["name"]: tool["inputSchema"] for tool in replies[1]["result"]["tools"]}
         contract = tools["chipjudge_verify_rca"]["properties"]["causal_chain"]
         self.assertFalse(contract["additionalProperties"])
-        self.assertEqual(set(contract["properties"]), {"trigger", "faulty_driver", "hops", "violation", "fix_anchor"})
+        self.assertEqual(set(contract["properties"]), {
+            "trigger", "faulty_driver", "hops", "violation", "fix_anchor",
+            "secondary_drivers", "diagnosis_mode", "temporal",
+        })
         self.assertEqual(set(contract["properties"]["hops"]["items"]["required"]),
                          {"from_signal", "to_signal", "edge_kind"})
         for reply in replies[2:]:
@@ -120,6 +123,76 @@ class McpServerTests(unittest.TestCase):
             self.assertNotIn("ranker_candidate", json.dumps(reply))
             self.assertNotIn("rtl.sv:1", json.dumps(reply))
         self.assertIn("time_ns", replies[2]["result"]["content"][0]["text"])
+
+    def test_non_rtl_observations_replay_without_sources_or_a_patch(self):
+        chain = {"diagnosis_mode": "non_rtl",
+                 "violation": {"signal": "y", "time_ns": 10, "actual": 1},
+                 "temporal": [{"signal": "a", "time_ns": 0, "value": 0}]}
+        wrong = {**chain, "temporal": [{"signal": "a", "time_ns": 0, "value": 1}]}
+        with mock_patch("chipjudge.mcp_server.has_pyslang", return_value=False):
+            replies = _memory([
+                *START,
+                _call("verify_rca", 2, causal_chain=chain, waveform_vcd=VCD),
+                _call("audit_public", 3, causal_chain=chain, waveform_vcd=VCD, patch=" \n"),
+                _call("audit_public", 4, causal_chain=chain, waveform_vcd=VCD, patch=PATCH),
+                _call("verify_rca", 5, causal_chain=wrong, waveform_vcd=VCD),
+            ])
+        observed, audited, prohibited, refuted = map(_result, replies[1:])
+        for result in (observed, audited):
+            self.assertEqual(result["evidence_level"], "L1_OBSERVATION_ONLY")
+            self.assertEqual(result["verdicts"]["rca"]["reason"], "NON_RTL_OBSERVATION_VERIFIED")
+            self.assertEqual(result["verdicts"]["rca"]["chain_temporal"]["replayed_count"], 2)
+            self.assertEqual(result["verdicts"]["patch"]["status"], "NOT_PROVIDED")
+            self.assertIsNone(result["ranker_candidate"])
+        self.assertEqual(prohibited["patch_guard"]["error"], "NON_RTL_DIAGNOSIS_WITH_PATCH")
+        self.assertEqual(prohibited["evidence_level"], "L0_REJECTED")
+        self.assertEqual(refuted["verdicts"]["rca"]["reason"], "NON_RTL_OBSERVATION_VALUE_MISMATCH")
+        self.assertEqual(refuted["evidence_level"], "L0_REJECTED")
+
+    @unittest.skipUnless(has_pyslang(), "AST extra is required")
+    def test_joint_audit_aligns_both_subsystem_drivers(self):
+        other = SOURCE.replace("module dut(", "module helper(").replace("output logic y", "output logic z").replace("assign y", "assign z")
+        diff = PATCH + "".join(unified_diff(
+            other.splitlines(keepends=True), other.replace("a & b", "a | b").splitlines(keepends=True),
+            fromfile="a/helper.sv", tofile="b/helper.sv",
+        ))
+        secondary = {"source": "helper.sv", "module": "helper", "line_start": 2, "driven_signal": "z"}
+        chain = {**CHAIN, "secondary_drivers": [secondary]}
+        args = {"rtl_sources": {"dut.sv": SOURCE, "helper.sv": other}, "waveform_vcd": VCD}
+        good, partial, refuted = map(_result, _memory([
+            *START,
+            _call("audit_public", 2, causal_chain=chain, patch=diff, **args),
+            _call("audit_public", 3, causal_chain=chain, patch=PATCH, **args),
+            _call("audit_public", 4, causal_chain={**chain, "secondary_drivers": [{**secondary, "line_start": 1}]},
+                  patch=diff, **args),
+        ])[1:])
+        self.assertEqual(good["evidence_level"], "L3_CAUSALLY_PROVEN")
+        self.assertEqual(good["signal_alignment"]["matched_signals"], ["dut.y", "helper.z"])
+        self.assertEqual(partial["signal_alignment"]["unaligned_driver_indices"], [1])
+        self.assertEqual(partial["evidence_level"], "L2_CHAIN_VERIFIED")
+        self.assertEqual(refuted["evidence_level"], "L0_REJECTED")
+        self.assertEqual(refuted["verdicts"]["rca"]["chain_structure"]["secondary_driver_checks"][0]["status"],
+                         "CONTRADICTED")
+        # Even when a shared top-level bus couples both modules, a 1-module patch must not align the untouched driver.
+        top = "module top(input logic a, b, output logic y, z);\n  dut u0(.a(a), .b(b), .y(y));\n  helper u1(.a(y), .b(b), .z(z));\nendmodule\n"
+        coupled = _result(_memory([
+            *START,
+            _call("audit_public", 5, causal_chain=chain, patch=PATCH,
+                  rtl_sources={"dut.sv": SOURCE, "helper.sv": other, "top.sv": top}, waveform_vcd=VCD),
+        ])[-1])
+        self.assertEqual(coupled["signal_alignment"]["reason"], "JOINT_DRIVER_ALIGNMENT_INCOMPLETE")
+        self.assertEqual(coupled["signal_alignment"]["unaligned_driver_indices"], [1])
+        self.assertEqual(coupled["evidence_level"], "L2_CHAIN_VERIFIED")
+
+    @unittest.skipUnless(has_pyslang(), "AST extra is required")
+    def test_public_audit_profile_defaults_to_candidate_id_and_keeps_explicit_root_cause(self):
+        args = {"rtl_sources": {"dut.sv": SOURCE}, "causal_chain": CHAIN, "patch": PATCH}
+        plain, explained = map(_result, _memory([
+            *START, _call("audit_public", 2, **args),
+            _call("audit_public", 3, root_cause="Incorrect operand selection", **args),
+        ])[1:])
+        self.assertEqual(plain["ranker_candidate"]["profile"]["root_cause"], "candidate")
+        self.assertEqual(explained["ranker_candidate"]["profile"]["root_cause"], "Incorrect operand selection")
 
     def test_protocol_and_tool_arguments_errors(self):
         requests = [
@@ -333,7 +406,8 @@ class McpWorkspaceTests(unittest.TestCase):
         result = _result(answers[2])
         self.assertEqual((result["signal"], result["value"]), ("tb_counter.u_dut.cnt", "00000010"))
         transitions = _result(answers[3])["transitions"]
-        self.assertIn({"time_ns": 30, "value": "00000010"}, transitions)
+        self.assertEqual((result["value_hex"], result["value_uint"]), ("0x02", 2))
+        self.assertIn({"time_ns": 30, "value": "00000010", "value_hex": "0x02", "value_uint": 2}, transitions)
 
     @unittest.skipUnless(has_pyslang(), "AST extra is required")
     def test_waveform_advisory_is_read_only_and_returns_no_workspace_path(self):
@@ -611,6 +685,55 @@ class McpWorkspaceTests(unittest.TestCase):
         self.assertEqual(replies[5]["error"]["code"], -32602)
         self.assertEqual(replies[6]["error"]["code"], -32602)
         self.assertEqual(self.snapshot(), before)
+
+    @unittest.skipUnless(has_pyslang(), "AST extra is required")
+    def test_conditional_macros_use_active_definitions_and_report_relative_diagnostics(self):
+        tick = chr(96)
+        header = f"{tick}define FEATURE\n"
+        rtl = (f'{tick}include "opts.svh"\n{tick}ifdef OPTIONAL\n  {tick}OPTIONAL u();\n'
+               f'{tick}elsif FEATURE\n  {tick}ifndef SUPPRESS\n    {tick}define EXPR a\n'
+               f'  {tick}else\n    {tick}UNUSED\n  {tick}endif\n'
+               f'{tick}else\n  {tick}UNUSED_OTHER\n{tick}endif\n'
+               + SOURCE.replace("a & b", f"{tick}EXPR & b"))
+        self.put("rtl/opts.svh", header)
+        self.put("filelist.f", "+define+FLAG\nrtl/dut.sv\n")
+        self.put("rtl/dut.sv", rtl)
+        line = next(index for index, text in enumerate(rtl.splitlines(), 1) if "assign y" in text)
+        chain = {**CHAIN, "faulty_driver": {**CHAIN["faulty_driver"], "source": "rtl/dut.sv",
+                                           "line_start": line, "line_end": line}}
+        reply = _memory([*START, _call("verify_rca", 2, filelist="filelist.f", waveform_vcd=VCD,
+                                      causal_chain=chain)], workspace=Workspace(self.root))[-1]
+        self.assertEqual(_result(reply)["verdicts"]["rca"]["status"], "SUPPORTED")
+        for fragment, diagnostic in (
+            (f"{tick}define TOP 1\n{tick}undef TOP\n{tick}TOP\n", "`TOP"),
+            (f'{tick}ifdef OPTIONAL\n{tick}include "../../escape.svh"\n{tick}endif\n', "`include"),
+            (f'{tick}ifdef OPTIONAL\n{tick}pragma hidden\n{tick}endif\n', "`pragma"),
+            (f'{tick}ifdef FLAG\n{tick}UNDEFINED_LIVE\n{tick}endif\n', "`UNDEFINED_LIVE"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                self.put("rtl/dut.sv", rtl + fragment)
+                bad = _memory([*START, _call("verify_rca", 2, filelist="filelist.f", causal_chain=CHAIN)],
+                              workspace=Workspace(self.root))[-1]
+                self.assertEqual(bad["error"]["code"], -32602)
+                self.assertIn("rtl/dut.sv", bad["error"]["message"])
+                self.assertIn(diagnostic, bad["error"]["message"])
+                self.assertNotIn(str(self.root), bad["error"]["message"])
+
+    def test_waveform_catalog_describes_formats_and_unknown_vector_keeps_binary_value(self):
+        self.put("vec.vcd", "$timescale 1ns $end\n$scope module unit $end\n"
+                            "$var wire 4 ! data [3:0] $end\n$upscope $end\n$enddefinitions $end\n#0\nb1x0z !\n")
+        replies = _memory([
+            *START, _request("tools/list", 2),
+            _call("waveform_query", 3, waveform_paths=["vec.vcd"], signal="unit.data", time_ns=0),
+        ], workspace=Workspace(self.root))
+        for descriptor in replies[1]["result"]["tools"]:
+            if descriptor["name"] in {"chipjudge_verify_rca", "chipjudge_audit_public",
+                                      "chipjudge_waveform_signals", "chipjudge_waveform_query"}:
+                self.assertTrue(all(fmt in descriptor["description"] for fmt in ("VCD", "FST", "FSDB")))
+        result = _result(replies[2])
+        self.assertEqual(result["value"], "1x0z")
+        self.assertIsNone(result.get("value_uint"))
+        self.assertIsNone(result.get("value_hex"))
 
     @unittest.skipUnless(has_pyslang(), "AST extra is required")
     def test_workspace_and_inline_accept_ieee_macro_operators(self):

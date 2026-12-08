@@ -85,10 +85,24 @@ _FIX = _object({
     "sources": _optional({"type": "array", "minItems": 1, "items": _SOURCE}),
     "target_signals": _optional({"type": "array", "minItems": 1, "items": _SIGNAL}),
 })
+_OBSERVATION = _object({
+    "signal": _SIGNAL, "value": _VALUE, "time_ns": _TIME, "module": _optional(_IDENT),
+}, "signal", "value", "time_ns")
+_NON_RTL = {"properties": {"diagnosis_mode": {"const": "non_rtl"}}, "required": ["diagnosis_mode"]}
 CAUSAL_CHAIN_SCHEMA = _object({
     "trigger": _TRIGGER, "faulty_driver": _DRIVER, "hops": {"type": "array", "items": _HOP},
-    "violation": _VIOLATION, "fix_anchor": _optional(_FIX),
-}, "faulty_driver", "violation")
+    "violation": {**_VIOLATION, "required": ["signal", "actual"]}, "fix_anchor": _optional(_FIX),
+    "secondary_drivers": {"type": "array", "items": _DRIVER},
+    "diagnosis_mode": {"enum": ["rtl_bug", "non_rtl"], "default": "rtl_bug"},
+    "temporal": {"type": "array", "items": _OBSERVATION},
+}, "violation")
+CAUSAL_CHAIN_SCHEMA.update({
+    "if": _NON_RTL,
+    "then": {"properties": {"violation": {"required": ["time_ns"], "properties": {"time_ns": _TIME}}}},
+    "else": {"required": ["faulty_driver"], "properties": {
+        "violation": {"required": ["expected"]}, "temporal": {"maxItems": 0},
+    }},
+})
 
 
 def _reject_unknown(raw: dict[Any, Any], schema: dict[str, Any], field: str) -> None:
@@ -240,25 +254,26 @@ def _validate_hop(raw: Any, index: int, evidence_count: int | None) -> dict[str,
     return hop
 
 
-def _validate_violation(raw: Any, evidence_count: int | None) -> dict[str, Any]:
+def _validate_violation(raw: Any, evidence_count: int | None, *, non_rtl: bool = False) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("causal_chain.violation must be a JSON object")
     _reject_unknown(raw, _VIOLATION, "causal_chain.violation")
     actual = _validate_signal_value(raw.get("actual"), "violation.actual")
-    expected = _validate_signal_value(raw.get("expected"), "violation.expected")
-    if actual == expected:
+    expected = (_validate_signal_value(raw.get("expected"), "violation.expected")
+                if not non_rtl or "expected" in raw else None)
+    if not non_rtl and actual == expected:
         raise ValueError("causal_chain.violation actual and expected values cannot be identical")
     violation: dict[str, Any] = {
         "signal": _validate_signal_name(raw.get("signal"), "violation.signal"),
         "actual": actual,
-        "expected": expected,
+        **({"expected": expected} if expected is not None else {}),
         "evidence_refs": _validate_evidence_refs(
             raw.get("evidence_refs"), "violation.evidence_refs", evidence_count
         ),
     }
     if "module" in raw and raw["module"] is not None:
         violation["module"] = _validate_identifier(raw["module"], "violation.module")
-    if "time_ns" in raw and raw["time_ns"] is not None:
+    if non_rtl or ("time_ns" in raw and raw["time_ns"] is not None):
         violation["time_ns"] = _validate_time_ns(raw["time_ns"], "violation.time_ns")
     if "spec_clause" in raw and raw["spec_clause"] is not None:
         if not isinstance(raw["spec_clause"], str) or not raw["spec_clause"].strip():
@@ -297,8 +312,12 @@ def validate_causal_chain(raw: Any, *, evidence_count: int | None = None) -> dic
     if not isinstance(raw, dict):
         raise ValueError("causal_chain must be a JSON object")
     _reject_unknown(raw, CAUSAL_CHAIN_SCHEMA, "causal_chain")
-    if "faulty_driver" not in raw or "violation" not in raw:
-        raise ValueError("causal_chain requires at least faulty_driver and violation")
+    mode = raw.get("diagnosis_mode", "rtl_bug")
+    if mode not in ("rtl_bug", "non_rtl"):
+        raise ValueError("causal_chain.diagnosis_mode must be rtl_bug or non_rtl")
+    non_rtl = mode == "non_rtl"
+    if "violation" not in raw or (not non_rtl and "faulty_driver" not in raw):
+        raise ValueError("causal_chain requires violation and, for rtl_bug, faulty_driver")
 
     raw_hops = raw.get("hops", [])
     if not isinstance(raw_hops, list):
@@ -306,10 +325,41 @@ def validate_causal_chain(raw: Any, *, evidence_count: int | None = None) -> dic
 
     normalized: dict[str, Any] = {
         "trigger": _validate_trigger(raw.get("trigger", {}), evidence_count),
-        "faulty_driver": _validate_faulty_driver(raw["faulty_driver"], evidence_count),
         "hops": [_validate_hop(item, i, evidence_count) for i, item in enumerate(raw_hops)],
-        "violation": _validate_violation(raw["violation"], evidence_count),
+        "violation": _validate_violation(raw["violation"], evidence_count, non_rtl=non_rtl),
     }
+    if "diagnosis_mode" in raw:
+        normalized["diagnosis_mode"] = mode
+    if "faulty_driver" in raw:
+        normalized["faulty_driver"] = _validate_faulty_driver(raw["faulty_driver"], evidence_count)
+    if "secondary_drivers" in raw:
+        if not isinstance(raw["secondary_drivers"], list):
+            raise ValueError("causal_chain.secondary_drivers must be a list")
+        secondary = []
+        for index, driver in enumerate(raw["secondary_drivers"]):
+            try:
+                secondary.append(_validate_faulty_driver(driver, evidence_count))
+            except ValueError as exc:
+                raise ValueError(f"causal_chain.secondary_drivers[{index}]: {exc}") from None
+        normalized["secondary_drivers"] = secondary
+    if "temporal" in raw:
+        points = raw["temporal"]
+        if not isinstance(points, list) or (points and not non_rtl):
+            raise ValueError("causal_chain.temporal must be a list of observations for non_rtl mode")
+        normalized["temporal"] = []
+        for index, point in enumerate(points):
+            field = f"causal_chain.temporal[{index}]"
+            if not isinstance(point, dict):
+                raise ValueError(f"{field} must be a JSON object")
+            _reject_unknown(point, _OBSERVATION, field)
+            entry = {
+                "signal": _validate_signal_name(point.get("signal"), field + ".signal"),
+                "time_ns": _validate_time_ns(point.get("time_ns"), field + ".time_ns"),
+                "value": _validate_signal_value(point.get("value"), field + ".value"),
+            }
+            if point.get("module") is not None:
+                entry["module"] = _validate_identifier(point["module"], field + ".module")
+            normalized["temporal"].append(entry)
     if "fix_anchor" in raw and raw["fix_anchor"] is not None:
         normalized["fix_anchor"] = _validate_fix_anchor(raw["fix_anchor"])
     return normalized

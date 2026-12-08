@@ -72,6 +72,12 @@ python -m chipjudge audit-tb --rtl dut.sv --max-mutants 12 --dry-run-mutants --o
 
 RTL 使用头文件或编译宏时，可运行 `chipjudge audit-tb -f filelist.f --dry-run-mutants`。Python 变异接口接收 `include_dirs` 和 `defines` 关键字参数。MCP 工作区的变异预览接收同名数组，包含目录以工作区为基准。变异位置限定在目标源文件内，避开头文件和宏展开。
 
+测试台需要读取固件或其他仿真数据时，可重复传入 `--data-file` 和 `--data-dir`。路径必须位于当前目录下。基线与各变异运行均在相同的相对路径下获得同一份数据快照。仅供仿真使用的宏可通过 `--tb-define` 传入。
+
+```bash
+chipjudge audit-tb -f filelist.f --testbench tb.sv --data-dir firmware --tb-define TB_MODE_SMOKE
+```
+
 [演示 06](examples/demo_06_tb_mutation_audit.py) 对比纯 Python 真值表测试与恒通过测试，生成四份报告，无需仿真器。
 
 ```shell

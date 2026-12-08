@@ -59,6 +59,36 @@ HEADER = '`define MACRO_OP ^\nassign header_y = a | b;\n'
 
 @unittest.skipUnless(has_pyslang(), "pyslang is required for mutation generation")
 class MutationAuditTests(unittest.TestCase):
+    def test_simulation_data_is_snapshotted_into_each_workspace_and_escape_is_rejected(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / "firmware" / "images").mkdir(parents=True)
+            image = root / "firmware" / "images" / "boot.hex"
+            image.write_bytes(b"cafebabe\n")
+            config = root / "config.bin"
+            config.write_bytes(b"\x00\xff")
+            calls = []
+
+            def runner(work):
+                local = work / "firmware" / "images" / "boot.hex"
+                self.assertEqual(local.read_bytes(), b"cafebabe\n")
+                self.assertEqual((work / "config.bin").read_bytes(), b"\x00\xff")
+                local.write_bytes(b"scratch")
+                calls.append(work)
+                return {"status": "PASS" if len(calls) == 1 else "FAIL"}
+
+            result = audit_testbench({"dut.sv": RTL}, runner, data_root=root, data_dirs=["firmware"],
+                                     data_files=[config], max_mutants=2)
+            self.assertEqual(result["counts"]["killed"], 2)
+            self.assertEqual(len(set(calls)), 3)
+            self.assertEqual(image.read_bytes(), b"cafebabe\n")
+            with self.assertRaisesRegex(ValueError, "inside the data root"):
+                audit_testbench({"dut.sv": RTL}, runner, data_root=root, data_files=["../escape"])
+            with self.assertRaisesRegex(ValueError, "not found.*missing"):
+                audit_testbench({"dut.sv": RTL}, runner, data_root=root, data_dirs=["missing"])
+            with self.assertRaisesRegex(ValueError, "collide"):
+                audit_testbench({"config.bin": RTL}, runner, data_root=root, data_files=[config])
+
     def test_round_robin_preview_parses_only_candidate_budget(self):
         sources = {
             name: f"module {name[:-3]}(input a,b,c, output y); assign y=(a & b) | c; endmodule"

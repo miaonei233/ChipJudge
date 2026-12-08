@@ -482,6 +482,63 @@ endmodule
                                                   "driven_signal": "feed"})
         self.assertEqual(explicit["status"], "SUPPORTED")
 
+    def test_opaque_binding_anchors_replay_waveform_and_keep_l1(self) -> None:
+        rtl = """\
+module dut(input a,b, output y,z);
+  unresolved mem(
+    .we({1'b0,a}),
+    .unused(b),
+    .out(y)
+  );
+  unresolved pos(
+    {1'b0,b},
+    z
+  );
+endmodule
+"""
+        graph = build_signal_graph([("dut.sv", rtl)])
+        driver = {"source": "dut.sv", "module": "dut", "line_start": 3, "line_end": 3,
+                  "driven_signal": "mem.we"}
+        checked = verify_driver_ownership(graph, driver)
+        self.assertEqual(checked["status"], "UNVERIFIED_STRUCTURE")
+        self.assertEqual(checked["opaque_bindings"][0]["parent_signals"], ["a"])
+        self.assertEqual(checked["opaque_bindings"][0]["port"], "we")
+        positional = verify_driver_ownership(graph, {**driver, "line_start": 8, "line_end": 8, "driven_signal": "b"})
+        self.assertEqual(positional["opaque_bindings"][0]["port_index"], 0)
+        for bad in ({**driver, "line_start": 4, "line_end": 4}, {**driver, "driven_signal": "other.we"}):
+            self.assertEqual(verify_driver_ownership(graph, bad)["status"], "CONTRADICTED")
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "dut.sv").write_text(rtl, encoding="utf-8")
+            (root / "test.vcd").write_text(
+                "$timescale 1ns $end\n$scope module dut $end\n$var wire 1 ! y $end\n"
+                "$upscope $end\n$enddefinitions $end\n#0\n0!\n#5\n1!\n", encoding="utf-8",
+            )
+            chain = {"faulty_driver": driver, "violation": {"signal": "y", "actual": 1, "expected": 0, "time_ns": 5}}
+            (root / "answer.json").write_text(json.dumps({"causal_chain": chain}), encoding="utf-8")
+            out = StringIO()
+            with redirect_stdout(out):
+                code = cli_main(["verify-rca", "--rtl", str(root / "dut.sv"), "--waveform", str(root / "test.vcd"),
+                                 "--answer", str(root / "answer.json")])
+            self.assertEqual(code, 3)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["evidence_level"], "L1_OBSERVATION_ONLY")
+            rca = payload["verdicts"]["rca"]
+            self.assertEqual(rca["reason"], "DRIVER_IN_OPAQUE_SUBMODULE")
+            self.assertTrue(rca["dynamic_verified"])
+            self.assertEqual(rca["chain_temporal"]["status"], "SUPPORTED")
+
+    def test_multi_operand_binding_reports_one_assignment(self) -> None:
+        rtl = ("module leaf(input data); endmodule\n"
+               "module dut(input a,b,c);\n  leaf u(.data((a & b) | c));\nendmodule\n")
+        graph = build_signal_graph([("dut.sv", rtl)])
+        driver = {"source": "dut.sv", "line_start": 3, "line_end": 3, "driven_signal": "u.data"}
+        result = verify_driver_ownership(graph, driver)
+        self.assertEqual(result["status"], "SUPPORTED")
+        self.assertEqual(len(result["matched_assignments"]), 1)
+        self.assertEqual(result["matched_assignments"][0]["lhs_signals"], ["data"])
+
     def test_opaque_positional_ports_are_recorded_but_open_ports_are_not(self) -> None:
         graph = build_signal_graph([("dut.sv", """\
 module dut(input logic a, input logic spare, output logic y);

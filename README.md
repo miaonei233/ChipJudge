@@ -72,6 +72,12 @@ Use `--rtl-dir` to discover RTL files or `--task` to use the files in a task con
 
 For RTL that uses headers or compiler defines, run `chipjudge audit-tb -f filelist.f --dry-run-mutants`. The Python mutation APIs accept `include_dirs` and `defines` as keyword arguments. Workspace mutation previews accept matching arrays, with include directories relative to the workspace. Mutation sites remain in the target source, outside headers and macro expansions.
 
+For testbenches that load firmware or other simulation inputs, repeat `--data-file` or `--data-dir` as needed. Paths must stay under the current directory, and each baseline or mutant run gets the same data snapshot at the original relative path. Use `--tb-define` for simulator-only definitions.
+
+```bash
+chipjudge audit-tb -f filelist.f --testbench tb.sv --data-dir firmware --tb-define TB_MODE_SMOKE
+```
+
 [Demo 06](examples/demo_06_tb_mutation_audit.py) compares a truth-table runner with a runner that always passes. It generates four reports with no simulator.
 
 ```shell
