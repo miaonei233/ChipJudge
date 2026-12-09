@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.0 (2026-12-09)
+
+### Structural AST Engine & Large-SoC Scalability
+- Include net declaration initializers (`wire x = expr;`), ordered/positional port connections, SystemVerilog `interface`/`modport` directional edges, port-binding lines, and parameter/localparam declarations in the Signal Dependency Graph and driver ownership checks.
+- Evaluate `generate if` conditions with Slang elaboration and prune definitively inactive branches; allow elaboration-time severity tasks (`$error`, `$fatal`, `$warning`, `$info`) inside `generate if/case` while continuing to block runtime simulation tasks.
+- Enforce terminal-hop reachability to `violation.signal` and prevent fail-open `L3` elevation when patch-to-RCA alignment is unverified; pure static patch guard now returns `L1_GUARD_PASSED` with real modified file and line anchors.
+- Add `secondary_drivers` joint-driver ownership and module-local patch alignment for coupled multi-subsystem faults, plus explicit `diagnosis_mode: "non_rtl"` verification with waveform checks and non-empty patch rejection.
+- Register opaque submodule named and positional port bindings as anchors without short-circuiting dynamic waveform replay (`dynamic_verified: true` while capping evidence at `L1_OBSERVATION_ONLY`).
+- Configure shared `pyslang` `SourceManager` include directories and `Bag` once per `build_signal_graph()` call instead of per file, eliminating $O(N^2 \times M)$ slowdown on multi-hundred-file SoC RTL repositories.
+
+### Waveform Replay & Commercial SVA Scope Support
+- Normalize native FST vector signal names, constant initial values, and real-valued samples so multi-bit vectors resolve reliably across VCD and FST backends.
+- Disambiguate short signal names via AST module-to-instance mapping while preserving strict ambiguity errors for multi-instance arrays, and prefer direct RTL parent scopes over bound SVA child scopes in simulator waveforms.
+- Attach `value_hex` and `value_uint` views for known multi-bit waveform queries, emit read-only `LARGE_VCD` performance advisories for large VCD traces, and list full candidate paths on ambiguity errors.
+
+### File Lists, Mutation Auditing & MCP Server
+- Support controlled environment variables and common EDA compiler options (`-y`, `-v`, `+libext+`, `-timescale`) in `-f` file lists; preserve headers for workspace staging and patch auditing while skipping them during standalone parsing, simulation, and mutation.
+- Switch `audit-tb` to round-robin multi-file mutant sampling with lazy re-parsing and localized diffs; add `--data-file`, `--data-dir`, and `--tb-define` for firmware/data snapshots in isolated simulation runs.
+- Track conditional preprocessor stacks (`ifdef`/`ifndef`/`elsif`/`else`/`endif`) and macro lifetimes in `chipjudge-mcp --workspace`, expose full `causal_chain` schemas with strict unknown-key rejection (`isError: true`), allow controlled `.svh` header audits, and add read-only `chipjudge_waveform_signals` and `chipjudge_waveform_query` tools.
+
 ## 0.3.0 (2026-12-07)
 
 - Recognize safe parameterized module instances in inactive RTL branches and validate multiline assertion macro casts across diff boundaries.
