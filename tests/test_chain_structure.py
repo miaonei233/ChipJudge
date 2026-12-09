@@ -802,6 +802,33 @@ endmodule
             self.assertEqual(bad_verdict["verdicts"]["rca"]["failed_hop_index"], 0)
             self.assertEqual(bad_verdict["evidence_level"], "L0_REJECTED")
 
+    def test_build_signal_graph_registers_include_dirs_once_for_multi_file_design(self) -> None:
+        from unittest import mock
+        import chipjudge.chain_structure as cs
+
+        with TemporaryDirectory() as tmp:
+            inc = Path(tmp) / "inc"
+            inc.mkdir()
+            (inc / "defs.svh").write_text("`define MY_VAL 1'b1\n", encoding="utf-8")
+            sources = [
+                (
+                    f"m{i}.sv",
+                    f'`include "defs.svh"\nmodule m{i}(input logic a, output logic y);\n  assign y = a & `MY_VAL;\nendmodule\n',
+                )
+                for i in range(6)
+            ]
+            with mock.patch.object(
+                cs, "_configure_slang_frontend", wraps=cs._configure_slang_frontend
+            ) as spy_cfg:
+                graph = build_signal_graph(sources, include_dirs=[inc, inc])
+                self.assertEqual(spy_cfg.call_count, 1)
+                self.assertEqual(len(graph.module_sources), 6)
+                for i in range(6):
+                    self.assertTrue(
+                        any(e.src == (f"m{i}", "a") and e.dst == (f"m{i}", "y") for e in graph.edges),
+                        f"Missing edge for m{i}",
+                    )
+
 
 class VerilatorPchHelperTests(unittest.TestCase):
     def test_parse_verilator_classes_and_external_cache_guard(self) -> None:

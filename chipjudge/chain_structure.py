@@ -178,6 +178,26 @@ def _staged_source_root(root: Path):
         _STAGED_SOURCE_ROOT.reset(token)
 
 
+def _configure_slang_frontend(
+    include_dirs: Sequence[str | Path] = (),
+    defines: Sequence[str] = (),
+    *,
+    source_manager: Any = None,
+) -> tuple[Any, Any]:
+    """Configure a pyslang SourceManager and Bag once for single or batch parsing."""
+    sm = source_manager if source_manager is not None else SourceManager()
+    pp = PreprocessorOptions()
+    inc_paths = list(dict.fromkeys(
+        Path(d).resolve().as_posix() for d in include_dirs if Path(d).is_dir()
+    ))
+    for inc in inc_paths:
+        sm.addUserDirectories(inc)
+        sm.addSystemDirectories(inc)
+    if defines:
+        pp.predefines = list(defines)
+    return sm, Bag([pp])
+
+
 def _parse_syntax_tree(
     source_text: str,
     *,
@@ -185,22 +205,18 @@ def _parse_syntax_tree(
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
     source_manager: Any = None,
+    bag: Any = None,
 ) -> tuple[Any, Any]:
     """Parse SystemVerilog text with optional include paths and preprocessor defines."""
     if not _HAS_PYSLANG:
         raise RuntimeError("pyslang is not installed in the current Python environment")
-    sm = source_manager if source_manager is not None else SourceManager()
-    pp = PreprocessorOptions()
-    inc_paths = [Path(d).resolve().as_posix() for d in include_dirs if Path(d).is_dir()]
+    if source_manager is not None and bag is not None:
+        sm = source_manager
+    else:
+        sm, bag = _configure_slang_frontend(
+            include_dirs=include_dirs, defines=defines, source_manager=source_manager,
+        )
     source_root = _STAGED_SOURCE_ROOT.get()
-    for inc in inc_paths:
-        sm.addUserDirectories(inc)
-        sm.addSystemDirectories(inc)
-    if inc_paths:
-        pp.additionalIncludePaths = inc_paths
-    if defines:
-        pp.predefines = list(defines)
-    bag = Bag([pp])
     origin = str(source_root / name) if source_root is not None else ""
     tree = SyntaxTree.fromText(source_text, sm, name, origin, bag)
     return tree, sm
@@ -964,7 +980,7 @@ def _build_slang_graph(
     graph = SignalDependencyGraph()
     pending_insts = graph._connections
     parsed = []
-    sm = SourceManager()
+    sm, bag = _configure_slang_frontend(include_dirs=include_dirs, defines=defines)
 
     for entry in rtl_sources:
         filename = entry[0] if isinstance(entry, tuple) else entry
@@ -979,7 +995,7 @@ def _build_slang_graph(
             text = path.read_text(encoding="utf-8-sig", errors="replace")
 
         tree, _ = _parse_syntax_tree(
-            text, name=source_norm, include_dirs=include_dirs, defines=defines, source_manager=sm,
+            text, name=source_norm, source_manager=sm, bag=bag,
         )
         parsed.append((source_norm, tree))
 
