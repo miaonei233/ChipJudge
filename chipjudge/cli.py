@@ -600,7 +600,8 @@ def _evaluate_patch(
     modified_sites: dict[str, int] | None = {} if validated_chain is None else None
 
     with TemporaryDirectory(prefix="cj_cli_guard_") as tmp:
-        stage = Path(tmp) / "work"
+        # Match the canonical paths used by the patch guard and include checks.
+        stage = Path(tmp).resolve() / "work"
         if cfg.get("inferred_rtl_dir"):
             for source in cfg["rtl"]:
                 target = stage / source.relative_to(rtl_dir)

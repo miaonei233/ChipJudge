@@ -12,6 +12,7 @@
 
 """Test the ChipJudge MCP server using memory streams and subprocess stdio."""
 
+from contextlib import contextmanager
 from difflib import unified_diff
 from io import StringIO
 import json
@@ -83,6 +84,7 @@ def _call(name, request_id, **args):
 
 
 def _result(response):
+    assert "error" not in response, response
     assert not response["result"]["isError"], response
     return json.loads(response["result"]["content"][0]["text"])
 
@@ -427,6 +429,30 @@ class McpWorkspaceTests(unittest.TestCase):
         self.assertNotIn(str(self.root), repr(answers))
 
     @unittest.skipUnless(has_pyslang(), "AST extra is required")
+    def test_workspace_patch_accepts_noncanonical_temporary_path(self):
+        source = f'{chr(96)}include <opts.svh>\n' + SOURCE
+        self.put("rtl/dut.sv", source)
+        self.put("inc/opts.svh", "")
+        changed = source.replace("a & b", "a ^ b")
+        patch = "".join(unified_diff(source.splitlines(keepends=True), changed.splitlines(keepends=True),
+                                     fromfile="a/rtl/dut.sv", tofile="b/rtl/dut.sv"))
+        before = self.snapshot()
+
+        @contextmanager
+        def aliased_temp(*args, **kwargs):
+            with TemporaryDirectory(*args, **kwargs) as tmp:
+                detour = Path(tmp) / "detour"
+                detour.mkdir()
+                yield str(detour / "..")
+
+        with mock_patch("chipjudge.cli.TemporaryDirectory", aliased_temp), \
+                mock_patch("chipjudge.patch_judge.TemporaryDirectory", aliased_temp):
+            response = _memory([*START, _call("judge_patch_guard", 2, rtl_files=["rtl/dut.sv"],
+                                             include_dirs=["inc"], patch=patch)],
+                               workspace=Workspace(self.root))[-1]
+        self.assertEqual(_result(response)["patch_guard"]["status"], "PASSED")
+        self.assertEqual(self.snapshot(), before)
+
     def test_included_header_patch_checks_candidate_unit_and_keeps_workspace_read_only(self):
         tick = chr(96)
         source = (f'{tick}include <opts.svh>\n' + SOURCE.replace("a & b", f"a & {tick}MASK").replace(

@@ -654,18 +654,20 @@ def _resolve_unique_signal(
             target = _canonical_path(signal)
             filtered = []
             direct = []
+            matched_instances: set[tuple[str, ...]] = set()
             for path in unscoped:
                 scopes = path.removesuffix("." + target).split(".") if path.endswith("." + target) else path.split(".")[:-1]
                 stem = [indexed.sub("", scope) for scope in scopes]
-                nearest = next((scope for scope in reversed(stem) if scope in owners), None)
-                if owners.get(nearest) == {module}:
+                nearest_idx = next((idx for idx in range(len(stem) - 1, -1, -1) if stem[idx] in owners), None)
+                if nearest_idx is not None and owners.get(stem[nearest_idx]) == {module}:
                     filtered.append(path)
-                    if stem and owners.get(stem[-1]) == {module}:
+                    matched_instances.add(tuple(scopes[: nearest_idx + 1]))
+                    if nearest_idx == len(stem) - 1:
                         direct.append(path)
-            if len(filtered) > 1 and len(direct) == 1:
+            if len(filtered) > 1 and len(matched_instances) == 1 and len(direct) == 1:
                 return direct[0], None
             if len(filtered) > 1:
-                return ambiguity(direct if len(direct) > 1 else filtered)
+                return ambiguity(direct if len(matched_instances) == 1 and len(direct) > 1 else filtered)
             if filtered:
                 return filtered[0], None
             # A known module with multiple unresolved matches cannot safely use

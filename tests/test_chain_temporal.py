@@ -220,6 +220,28 @@ class Engine2TemporalUnitTests(unittest.TestCase):
             self.assertEqual(result["status"], "SUPPORTED")
             self.assertEqual(result["replayed_points"][0]["path"], "tb.dut.u_ctrl.busy")
 
+    @unittest.skipUnless(has_pyslang(), "AST extra required for instance map")
+    def test_module_type_preserves_ambiguity_across_distinct_instances_with_nested_scope(self):
+        rtl = "module ctrl(output logic busy); endmodule\nmodule dut; ctrl u0(); ctrl u1(); endmodule\n"
+        graph = build_signal_graph([("dut.sv", rtl)])
+        vcd = (
+            "$timescale 1ns $end\n$scope module tb $end\n$scope module dut $end\n"
+            "$scope module u0 $end\n$var wire 1 ! busy $end\n$upscope $end\n"
+            "$scope module u1 $end\n$scope module g_status $end\n"
+            "$var wire 1 # busy $end\n$upscope $end\n$upscope $end\n"
+            "$upscope $end\n$upscope $end\n$enddefinitions $end\n#0\n1!\n0#\n"
+        )
+        chain = {"violation": {"module": "ctrl", "signal": "busy", "actual": 1, "expected": 0, "time_ns": 0}}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "trace.vcd"
+            path.write_text(vcd, encoding="utf-8")
+            wave = VcdWaveformBackend(path)
+            result = verify_causal_chain_temporal(wave, chain, instance_names=graph.waveform_instance_names())
+            self.assertEqual(result["status"], "INSUFFICIENT_EVIDENCE")
+            self.assertIn("WAVEFORM_SIGNAL_AMBIGUOUS:busy", result["reason"])
+            self.assertIn("tb.dut.u0.busy", result["reason"])
+            self.assertIn("tb.dut.u1.g_status.busy", result["reason"])
+
     def test_value_matching_multibit_and_four_state_xz(self) -> None:
         self.assertTrue(values_match(5, "0101"))
         self.assertTrue(values_match("4'b0101", "00000101"))

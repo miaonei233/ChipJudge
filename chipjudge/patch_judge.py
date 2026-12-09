@@ -690,7 +690,7 @@ def apply_patch(
 
     staging_parent = _publish_to.parent if _publish_to is not None else None
     with TemporaryDirectory(prefix="chipjudge_stage_", dir=staging_parent) as tmp_dir:
-        stage_work = Path(tmp_dir) / "work"
+        stage_work = Path(tmp_dir).resolve() / "work"
         shutil.copytree(work_path, stage_work, symlinks=True)
         original_sources: dict[str, bytes] = {}
         if _publish_to is not None:
