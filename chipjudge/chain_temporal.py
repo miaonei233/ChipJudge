@@ -653,14 +653,19 @@ def _resolve_unique_signal(
                     owners.setdefault(name, set()).add(module_type)
             target = _canonical_path(signal)
             filtered = []
+            direct = []
             for path in unscoped:
                 scopes = path.removesuffix("." + target).split(".") if path.endswith("." + target) else path.split(".")[:-1]
                 stem = [indexed.sub("", scope) for scope in scopes]
                 nearest = next((scope for scope in reversed(stem) if scope in owners), None)
                 if owners.get(nearest) == {module}:
                     filtered.append(path)
+                    if stem and owners.get(stem[-1]) == {module}:
+                        direct.append(path)
+            if len(filtered) > 1 and len(direct) == 1:
+                return direct[0], None
             if len(filtered) > 1:
-                return ambiguity(filtered)
+                return ambiguity(direct if len(direct) > 1 else filtered)
             if filtered:
                 return filtered[0], None
             # A known module with multiple unresolved matches cannot safely use
