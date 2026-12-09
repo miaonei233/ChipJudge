@@ -4,13 +4,13 @@
 
 Use ChipJudge as the grading and causal-evidence audit layer on top of HWE-Bench, CirFix, or your team's internal RTL regression suite. Keep your existing task corpus and point ChipJudge at its RTL, waveforms, and regression fixtures through a portable `task.json`.
 
-[Version 0.3.0](pyproject.toml) · Python 3.10+ · [MIT License](LICENSE)
+[Version 0.4.0](pyproject.toml) · Python 3.10+ · [MIT License](LICENSE)
 
 **English** | [简体中文](README_zh.md)
 
 ---
 
-## v0.3.0
+## v0.4.0
 
 [Start a local task](#start-a-local-task) · [Connect an RTL repository with VCD or FST](#read-only-workspace-with-vcd-or-fst) · [Connect a Verdi FSDB reader](#synopsys-verdi-fsdb)
 
@@ -71,6 +71,12 @@ python -m chipjudge audit-tb --rtl dut.sv --max-mutants 12 --dry-run-mutants --o
 Use `--rtl-dir` to discover RTL files or `--task` to use the files in a task configuration. For a simulator-backed audit, supply a trusted testbench with `--testbench tb.sv` or the task's `spec.testbench`. Use `--simulator icarus` or `--simulator verilator` and set `--top` when needed. A runtime exit failure kills a mutant. Compile errors are excluded from the kill-rate denominator and timeouts count toward the denominator without counting as kills. The baseline must pass. Set `--min-kill-rate` to choose the threshold and use `--report-md` and `--report-html` for offline reports.
 
 For RTL that uses headers or compiler defines, run `chipjudge audit-tb -f filelist.f --dry-run-mutants`. The Python mutation APIs accept `include_dirs` and `defines` as keyword arguments. Workspace mutation previews accept matching arrays, with include directories relative to the workspace. Mutation sites remain in the target source, outside headers and macro expansions.
+
+For testbenches that load firmware or other simulation inputs, repeat `--data-file` or `--data-dir` as needed. Paths must stay under the current directory, and each baseline or mutant run gets the same data snapshot at the original relative path. Use `--tb-define` for simulator-only definitions.
+
+```bash
+chipjudge audit-tb -f filelist.f --testbench tb.sv --data-dir firmware --tb-define TB_MODE_SMOKE
+```
 
 [Demo 06](examples/demo_06_tb_mutation_audit.py) compares a truth-table runner with a runner that always passes. It generates four reports with no simulator.
 
@@ -451,8 +457,9 @@ Provenance checks, conservative ranking, and unit tests run with **zero EDA tool
 - [x] **v0.1.0:** Layer 0/1 overlay provenance & `` `ifdef `` macro stack verification, content-fingerprint union-find deduplication, symmetric AB/BA Bradley–Terry conservative ranker, transactional 6-gate anti-cheat patch guard (multi-line comment-aware lexer, `$clog2` allowlist, fresh-trace enforcement), and `abstain` / `minimal_diff` tie policies.
 - [x] **v0.2.0:** Deterministic AST and waveform verification, unified CLI, and offline audit reports.
 - [x] **v0.3.0:** Opaque submodule tri-state & X/Z verification, deterministic `audit-tb` mutation auditing, pluggable structural/FSDB backends with Verdi template, native `-f filelist.f`, read-only `chipjudge-mcp --workspace`, `doctor`/`init-task`, and 3-OS GitHub Actions CI.
+- [x] **v0.4.0:** Production SoC hardening — net inline initializers, Slang `generate if` dead-branch pruning, positional port & `interface`/`modport` graphs, native FST vector normalization, SVA `bind` scope disambiguation, conditional-macro workspace scanning, multi-driver (`secondary_drivers`) & `non_rtl` RCA modes, round-robin `audit-tb` with `--data-dir`/`--tb-define`, read-only MCP waveform tools, and linear-time multi-file `SourceManager` scaling.
 - [ ] Additional AST frontend adapters, pluggable SVA coverage oracles, and elaboration-time check tuning.
-- [ ] **v0.4:** Containerized sandbox runner templates (Docker / OCI) for reproducible blind multi-agent RTL benchmark harnesses.
+- [ ] **v0.5:** Containerized sandbox runner templates (Docker / OCI) for reproducible blind multi-agent RTL benchmark harnesses.
 
 ---
 

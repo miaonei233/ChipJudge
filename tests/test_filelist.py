@@ -11,6 +11,7 @@
 # ==============================================================================
 
 from contextlib import redirect_stderr, redirect_stdout
+from difflib import unified_diff
 from io import StringIO
 import json
 import os
@@ -58,6 +59,25 @@ class FilelistTests(unittest.TestCase):
             "filelists": [outer, nested],
         })
 
+    def test_eda_library_flags_and_environment_paths_are_contained(self):
+        direct = self.put("workspace/core/main.sv")
+        explicit = self.put("workspace/libs/extra.svh")
+        library = self.put("workspace/libs/a.v")
+        self.put("workspace/libs/z.sv")
+        self.put("outside.v")
+        workspace = direct.parent.parent
+        listing = self.put("workspace/rtl.f",
+                           '${DIR}/main.sv -v $LIB/extra.svh -y $LIB +libext+.v -timescale 1ns/1ps')
+        arguments = {"workspace_root": workspace, "environment": {"DIR": "core", "LIB": "libs"}}
+        self.assertEqual(parse_filelist(listing, **arguments)["rtl"], [direct, explicit, library])
+        with self.assertRaisesRegex(ValueError, "Undefined.*LIB"):
+            parse_filelist(listing, workspace_root=workspace, environment={"DIR": "core"})
+        with self.assertRaisesRegex(ValueError, "Outside|outside"):
+            parse_filelist(self.put("workspace/escape.f", "-y ${LIB} +libext+.v"),
+                           workspace_root=workspace, environment={"LIB": ".."})
+        with self.assertRaisesRegex(ValueError, "Invalid.*timescale"):
+            parse_filelist(self.put("workspace/timescale.f", "-timescale bogus"))
+
     def test_cycle_and_maximum_depth_fail_closed(self):
         outer = self.put("a.f", "-f nested/b.f")
         self.put("nested/b.f", "-f ../a.f")
@@ -68,7 +88,7 @@ class FilelistTests(unittest.TestCase):
 
     def test_missing_files_and_unsupported_options_fail_closed(self):
         for argument, error in [
-            ("-y directory", "Unsupported filelist option"), ('"unfinished', "Unterminated quoted"),
+            ("-vendor-flag", "Unsupported filelist option"), ("-y directory", "Missing filelist include directory"), ('"unfinished', "Unterminated quoted"),
             ("/* unfinished", "Unterminated block"), ("-f", "Missing argument"),
             ("-I./missing", "Missing filelist include directory"), ("missing.sv", "Missing filelist file"),
         ]:
@@ -147,6 +167,63 @@ class FilelistTests(unittest.TestCase):
             audit = self.run_cli("audit", "--task", task, "-f", core, "--answer", answer,
                                  "--patch", patch, "--guard-only")
             self.assertEqual(audit["evidence_level"], "L3_CAUSALLY_PROVEN")
+
+    def test_filelist_audit_accepts_git_root_and_rtl_relative_patches(self):
+        _, patch = write_fixture(self.root)
+        listing = self.put("filelist.f", "rtl/capture.sv\n")
+        modern = self.put("git.patch", patch.read_text(encoding="utf-8").replace("/capture.sv", "/rtl/capture.sv"))
+        answer = self.put("answer.json", json.dumps(SUBMISSIONS[0][1]))
+        for diff, allowed in ((modern, "rtl/capture.sv"), (modern, "capture.sv"), (patch, "rtl/capture.sv")):
+            with self.subTest(diff=diff.name, allowed=allowed):
+                result = self.run_cli("audit", "-f", listing, "--patch", diff, "--allowed", allowed,
+                                      "--answer", answer, "--guard-only")
+                self.assertEqual(result["verdicts"]["rca_patch_consistency"]["status"], "CONSISTENT")
+                self.assertEqual(result["evidence_level"], "L2_CHAIN_VERIFIED")
+        guard = self.run_cli("judge-patch", "-f", listing, "--patch", modern)
+        self.assertEqual(guard["evidence_level"], "L1_GUARD_PASSED")
+
+    def test_dynamic_audit_with_unaligned_patch_cannot_award_l3(self):
+        write_fixture(self.root)
+        baseline = (self.root / "rtl/capture.sv").read_text(encoding="utf-8")
+        patch = self.put("comment.patch", "".join(unified_diff(
+            baseline.splitlines(keepends=True), ("// a comment\n" + baseline).splitlines(keepends=True),
+            fromfile="a/rtl/capture.sv", tofile="b/rtl/capture.sv",
+        )))
+        answer = self.put("answer.json", json.dumps(SUBMISSIONS[0][1]))
+        listing = self.put("filelist.f", "rtl/capture.sv\n")
+        result = self.run_cli("audit", "-f", listing, "--patch", patch, "--answer", answer, "--guard-only",
+                              "--waveform", self.root / "faulty.vcd", "--ref-waveform", self.root / "reference.vcd")
+        self.assertTrue(result["verdicts"]["rca"]["dynamic_verified"])
+        self.assertEqual(result["verdicts"]["rca_patch_consistency"],
+                         {"status": "UNVERIFIED", "reason": "NO_MODIFIED_SIGNALS_EXTRACTED"})
+        self.assertEqual(result["evidence_level"], "L2_CHAIN_VERIFIED")
+
+    def test_headers_stay_in_filelist_but_are_not_mutated_as_translation_units(self):
+        source = "module core(input logic a,b, output logic y); assign y=a&b; endmodule\n"
+        rtl = self.put("rtl/core.sv", source)
+        header = self.put("rtl/helper.svh", source.replace("core", "header"))
+        legacy = self.put("rtl/other.vh", source.replace("core", "other"))
+        listing = self.put("rtl.f", "rtl/helper.svh rtl/other.vh rtl/core.sv")
+        self.assertEqual(parse_filelist(listing)["rtl"], [header, legacy, rtl])
+        preview = self.run_cli("audit-tb", "-f", listing, "--dry-run-mutants", "--max-mutants", 3)
+        self.assertEqual([entry["source"] for entry in preview["mutants"]], ["rtl/core.sv"])
+
+    def test_cli_advisory_is_additive_for_verify_and_audit(self):
+        _, patch = write_fixture(self.root)
+        faulty = self.root / "faulty.vcd"
+        with faulty.open("ab") as output:
+            output.write(b" " * 5_000_000)
+        listing = self.put("filelist.f", "rtl/capture.sv\n")
+        answer = self.put("answer.json", json.dumps(SUBMISSIONS[0][1]))
+        common = ["-f", listing, "--answer", answer, "--waveform", faulty,
+                  "--ref-waveform", self.root / "reference.vcd"]
+        verdict = self.run_cli("verify-rca", *common)
+        audit = self.run_cli("audit", *common, "--patch", patch)
+        self.assertEqual(verdict["verdicts"]["rca"]["status"], "SUPPORTED")
+        self.assertEqual(audit["evidence_level"], "L3_CAUSALLY_PROVEN")
+        self.assertEqual(verdict["waveform_advisory"], audit["waveform_advisory"])
+        self.assertEqual(verdict["waveform_advisory"]["code"], "LARGE_VCD")
+        self.assertNotIn(str(self.root), str(audit["waveform_advisory"]))
 
     def test_other_cli_entry_points_and_invalid_inputs(self):
         _rtl, patch = write_fixture(self.root)

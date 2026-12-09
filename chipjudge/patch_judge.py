@@ -33,7 +33,7 @@ Security boundary:
 
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 import csv
 import ctypes
 import difflib
@@ -50,7 +50,9 @@ import subprocess
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any, Callable, Iterable, Sequence
 
-from .chain_structure import _analyze_rtl_ast_safety_detail, _is_module_instantiation, analyze_rtl_ast_safety, has_pyslang
+from .chain_structure import (
+    _analyze_rtl_ast_safety_detail, _is_module_instantiation, _staged_source_root, analyze_rtl_ast_safety, has_pyslang,
+)
 from .logic_checks import check_combinational_logic
 from .parameter_checks import check_parameter_widths
 from .provenance import evaluate_bundle
@@ -425,6 +427,8 @@ def scan_rtl_diff_safety(
     defines: Sequence[str] = (),
     filename: str = "rtl.sv",
     _allow_self_contained: bool = False,
+    _after_include_dirs: Sequence[str | Path] | None = None,
+    _after_source_root: Path | None = None,
 ) -> list[str]:
     """Inspect full-file RTL changes with stateful token + semantic ``pyslang`` AST guards.
 
@@ -476,6 +480,8 @@ def scan_rtl_diff_safety(
             filename=filename,
             include_dirs=include_dirs,
             defines=defines,
+            _after_include_dirs=_after_include_dirs,
+            _after_source_root=_after_source_root,
         )
         violations.extend(ast_violations)
         checked_code, _ = strip_verilog_comments(_mask_ast_approvals(after_source, approvals))
@@ -617,6 +623,10 @@ def _patch_path_verdict(numstat: bytes, before: dict[str, str], allowed: set[str
     return "OUT_OF_SCOPE" if outside_scope else None
 
 
+def _rebase_include_dirs(dirs: Sequence[str | Path], src: Path, dst: Path) -> list[Path]:
+    return [dst / Path(path).relative_to(src) for path in dirs]
+
+
 def apply_patch(
     work: str | Path,
     patch: str | Path,
@@ -627,6 +637,9 @@ def apply_patch(
     _publish_to: Path | None = None,
     _expected_inputs: dict[str, str] | None = None,
     _source_policy: Callable[[str, str], None] | None = None,
+    _stage_policy: Callable[[Path], None] | None = None,
+    _translation_units: Sequence[str] = (),
+    _modified_sites: dict[str, int] | None = None,
     _include_dirs: Sequence[str | Path] = (),
     _defines: Sequence[str] = (),
 ) -> str | None:
@@ -677,7 +690,7 @@ def apply_patch(
 
     staging_parent = _publish_to.parent if _publish_to is not None else None
     with TemporaryDirectory(prefix="chipjudge_stage_", dir=staging_parent) as tmp_dir:
-        stage_work = Path(tmp_dir) / "work"
+        stage_work = Path(tmp_dir).resolve() / "work"
         shutil.copytree(work_path, stage_work, symlinks=True)
         original_sources: dict[str, bytes] = {}
         if _publish_to is not None:
@@ -717,12 +730,17 @@ def apply_patch(
         changed_allowed = [
             name for name in sorted(allowed_set) if name in before and after.get(name) != before[name]
         ]
+        if _stage_policy is not None:
+            _stage_policy(stage_work)
         if check_rtl_safety:
             stage_inc_dirs = sorted(
                 {stage_work} | {p.parent for p in stage_work.rglob("*") if p.is_file() and p.suffix in {".svh", ".vh"}}
             )
             all_violations: list[str] = []
-            for name in changed_allowed:
+            inspected = set(changed_allowed)
+            if _stage_policy is not None:
+                inspected.update(_translation_units)
+            for name in sorted(inspected):
                 try:
                     before_text = (original_sources[name].decode("utf-8-sig") if _publish_to is not None else
                                    (work_path / name).read_text(encoding="utf-8-sig"))
@@ -732,14 +750,19 @@ def apply_patch(
                 if _source_policy is not None:
                     _source_policy(name, before_text)
                     _source_policy(name, after_text)
-                file_violations = scan_rtl_diff_safety(
-                    before_text,
-                    after_text,
-                    include_dirs=[*stage_inc_dirs, *_include_dirs] if _source_policy is None else _include_dirs,
-                    defines=_defines,
-                    filename=name,
-                    _allow_self_contained=_source_policy is not None,
-                )
+                controlled_sources = _source_policy is not None or _stage_policy is not None
+                with _staged_source_root(work_resolved) if _stage_policy is not None else nullcontext():
+                    file_violations = scan_rtl_diff_safety(
+                        before_text,
+                        after_text,
+                        include_dirs=_include_dirs if controlled_sources else [*stage_inc_dirs, *_include_dirs],
+                        defines=_defines,
+                        filename=name,
+                        _allow_self_contained=controlled_sources,
+                        _after_include_dirs=(_rebase_include_dirs(_include_dirs, work_resolved, stage_work)
+                                             if _stage_policy is not None else None),
+                        _after_source_root=stage_work if _stage_policy is not None else None,
+                    )
                 all_violations.extend(f"{name}:{item}" for item in file_violations)
             if all_violations:
                 log_path.write_text(
@@ -748,8 +771,26 @@ def apply_patch(
                 )
                 return "UNSAFE_RTL_TOKEN"
 
+        sites = {}
+        if _modified_sites is not None:
+            for name in changed_allowed:
+                original = (original_sources[name] if _publish_to is not None
+                            else (work_path / name).read_bytes())
+                replacement = (stage_work / name).read_bytes()
+                # Use the applied diff so context and any hunk offset do not become an anchor.
+                before_lines = original.replace(b"\r\n", b"\n").splitlines(keepends=True)
+                after_lines = replacement.replace(b"\r\n", b"\n").splitlines(keepends=True)
+                if before_lines == after_lines:
+                    continue
+                sites[name] = next(
+                    (line for line, (old, new) in enumerate(zip(before_lines, after_lines), 1) if old != new),
+                    min(len(before_lines), len(after_lines)) + 1,
+                )
+
         if _publish_to is not None:
             stage_work.rename(_publish_to)
+            if _modified_sites is not None:
+                _modified_sites.update(sites)
             return None
 
         backups = {name: (work_path / name).read_bytes() for name in changed_allowed}
@@ -775,6 +816,8 @@ def apply_patch(
                 with suppress(BaseException):
                     tmp_dest.unlink(missing_ok=True)
             raise
+        if _modified_sites is not None:
+            _modified_sites.update(sites)
 
     return None
 

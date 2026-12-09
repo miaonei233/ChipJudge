@@ -28,6 +28,8 @@ EVIDENCE_LEVEL_ORDER: dict[str | None, int] = {
     "UNSPECIFIED": 0,
     "L0_REJECTED": 0,
     "L1_OBSERVATION_ONLY": 1,
+    "L1_GUARD_PASSED": 1,
+    "L1_PATCH_VERIFIED": 1,
     "L2_CHAIN_VERIFIED": 2,
     "L3_CAUSALLY_PROVEN": 3,
 }

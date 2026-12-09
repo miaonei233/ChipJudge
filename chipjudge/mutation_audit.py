@@ -14,19 +14,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from difflib import unified_diff
-from itertools import count
+from bisect import bisect_left, bisect_right
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from itertools import accumulate, count, islice
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 from tempfile import TemporaryDirectory
 from typing import Any
 
 from .chain_structure import (
     SyntaxKind, _children, _is_assignment_kind, _parse_syntax_tree, has_pyslang,
 )
+from .filelist import is_rtl_header
 from .sim_runner import simulate
 
 
@@ -59,8 +62,44 @@ def generate_rtl_mutants(
     """Select local variants and reparse each with the original preprocessing options."""
     filename = _relative_name(filename)
     _check_limit(max_mutants)
+    if is_rtl_header(filename):
+        return []
     if not has_pyslang():
         raise RuntimeError('RTL mutation generation requires pyslang. Run pip install "chipjudge[ast]".')
+    return list(islice(_iter_rtl_mutants(source_text, filename, include_dirs, defines), max_mutants))
+
+
+def _mutation_diff(
+    source: bytes, offsets: list[int], start: int, end: int, replacement: bytes, filename: str,
+) -> str:
+    """Render the one changed range plus three lines of context on each side."""
+    first = bisect_right(offsets, start) - 1
+    stop = bisect_left(offsets, end)
+    left, right = max(first - 3, 0), min(stop + 3, len(offsets) - 1)
+    new = source[offsets[first]:start] + replacement + source[end:offsets[stop]]
+    new_lines = new.splitlines(keepends=True)
+    old_count = right - left
+    new_count = old_count - (stop - first) + len(new_lines)
+    hunk = [
+        f"--- a/{filename}\n+++ b/{filename}\n@@ -{left + 1},{old_count} +{left + 1},{new_count} @@\n".encode()
+    ]
+    groups = (
+        (b" ", source[offsets[left]:offsets[first]].splitlines(keepends=True)),
+        (b"-", source[offsets[first]:offsets[stop]].splitlines(keepends=True)),
+        (b"+", new_lines),
+        (b" ", source[offsets[stop]:offsets[right]].splitlines(keepends=True)),
+    )
+    for prefix, lines in groups:
+        for line in lines:
+            hunk.append(prefix + line)
+            if not line.endswith(b"\n"):
+                hunk.append(b"\n\\ No newline at end of file\n")
+    return b"".join(hunk).decode("utf-8")
+
+
+def _iter_rtl_mutants(
+    source_text: str, filename: str, include_dirs: Sequence[str | Path], defines: Sequence[str],
+) -> Iterator[dict[str, Any]]:
     tree, sm = _parse_syntax_tree(source_text, name=filename, include_dirs=include_dirs, defines=defines)
     if any(diag.isError() for diag in tree.diagnostics):
         raise ValueError(f"Cannot mutate RTL with syntax errors: {filename}")
@@ -99,7 +138,7 @@ def generate_rtl_mutants(
                 statement = statement.statement
             walk(statement, True)
             return
-        if kind == SyntaxKind.ContinuousAssign:
+        if kind in (SyntaxKind.ContinuousAssign, SyntaxKind.NetDeclaration):
             active = True
         if active and kind == SyntaxKind.ForLoopStatement:
             walk(node.statement, True)
@@ -129,27 +168,22 @@ def generate_rtl_mutants(
         for child in _children(node):
             walk(child, active)
 
-    if max_mutants == 0:
-        return []
     walk(tree.root)
-    mutants = []
+    offsets = [0, *accumulate(map(len, source.splitlines(keepends=True)))]
+    number = 0
     for (line, _column, kind), (start, end, after) in sorted(candidates.items()):
         before = source[start:end].decode("utf-8")
-        mutated = (source[:start] + after.encode() + source[end:]).decode("utf-8")
+        replacement = after.encode("utf-8")
+        mutated = (source[:start] + replacement + source[end:]).decode("utf-8")
         parsed, _mutant_sm = _parse_syntax_tree(mutated, name=filename, include_dirs=include_dirs, defines=defines)
         if any(diag.isError() for diag in parsed.diagnostics):
             continue
-        diff_lines = unified_diff(source_text.splitlines(keepends=True), mutated.splitlines(keepends=True),
-                                  fromfile=f"a/{filename}", tofile=f"b/{filename}")
-        diff = "".join(text if text.endswith("\n") else text + "\n\\ No newline at end of file\n"
-                       for text in diff_lines)
-        mutants.append({
-            "mutant_id": f"M{len(mutants) + 1:03d}", "source": filename, "line": line, "kind": kind,
+        diff = _mutation_diff(source, offsets, start, end, replacement, filename)
+        number += 1
+        yield {
+            "mutant_id": f"M{number:03d}", "source": filename, "line": line, "kind": kind,
             "before": before, "after": after, "mutated_source": mutated, "diff": diff,
-        })
-        if len(mutants) >= max_mutants:
-            break
-    return mutants
+        }
 
 
 def _source_texts(rtl_sources: Mapping[str, str] | Sequence[tuple[str, str] | str | Path]) -> dict[str, str]:
@@ -176,17 +210,68 @@ def _select_mutants(
     names = set(sources) if targets is None else {_relative_name(name) for name in targets}
     if not names <= sources.keys():
         raise ValueError("Mutation targets must be staged source filenames")
+    if not names or not limit:
+        return []
+    if not has_pyslang():
+        raise RuntimeError('RTL mutation generation requires pyslang. Run pip install "chipjudge[ast]".')
+    pending = deque(_iter_rtl_mutants(sources[name], name, include_dirs, defines)
+                    for name in sorted(names) if not is_rtl_header(name))
     mutants = []
-    for name in sorted(names):
-        if len(mutants) >= limit:
-            break
-        for mutant in generate_rtl_mutants(
-            sources[name], filename=name, max_mutants=limit - len(mutants),
-            include_dirs=include_dirs, defines=defines,
-        ):
+    while pending and len(mutants) < limit:
+        variants = pending.popleft()
+        mutant = next(variants, None)
+        if mutant is not None:
             mutant["mutant_id"] = f"M{len(mutants) + 1:03d}"
             mutants.append(mutant)
+            pending.append(variants)
     return mutants
+
+
+def _simulation_data(
+    root: Path, files: Sequence[str | Path], directories: Sequence[str | Path],
+) -> dict[str, bytes]:
+    """Snapshot contained regular files without following symbolic links or junctions."""
+    root = root.resolve()
+    result: dict[str, bytes] = {}
+
+    def checked(path: Path):
+        if not path.is_relative_to(root):
+            raise ValueError("Simulation data path lies outside the data root")
+        try:
+            info = path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            raise ValueError(f"Simulation data path not found: {path.relative_to(root).as_posix()}") from None
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError(f"Simulation data links are not allowed: {path.relative_to(root).as_posix()}")
+        return info
+
+    def collect(path: Path, directory: bool) -> None:
+        info = checked(path)
+        if directory and stat.S_ISDIR(info.st_mode):
+            for entry in sorted(path.iterdir()):
+                collect(entry, stat.S_ISDIR(checked(entry).st_mode))
+        elif not directory and stat.S_ISREG(info.st_mode):
+            name = _relative_name(path.relative_to(root).as_posix())
+            if name not in result:
+                try:
+                    result[name] = path.read_bytes()
+                except OSError:
+                    raise ValueError(f"Could not read simulation data file: {name}") from None
+        else:
+            kind = "directory" if directory else "regular file"
+            raise ValueError(f"Expected a simulation data {kind}: {path.relative_to(root).as_posix()}")
+
+    for paths, directory in ((files, False), (directories, True)):
+        for raw in paths:
+            path = root / Path(raw)
+            if not path.is_relative_to(root) or path == root or ".." in path.parts:
+                raise ValueError("Simulation data must be a file or subdirectory inside the data root")
+            for parent in reversed(path.parents):
+                if parent != root and parent.is_relative_to(root):
+                    checked(parent)
+            collect(path, directory)
+    return result
 
 
 def audit_testbench(
@@ -198,14 +283,28 @@ def audit_testbench(
     min_kill_rate: float = 0.8,
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
+    data_files: Sequence[str | Path] = (),
+    data_dirs: Sequence[str | Path] = (),
+    data_root: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Run a pristine baseline and one fresh workspace per variant."""
+    """Run isolated baseline and mutant workspaces with identical data snapshots."""
     _check_limit(max_mutants)
     if not 0 <= min_kill_rate <= 1:
         raise ValueError("min_kill_rate must be between 0 and 1")
     sources = _source_texts(rtl_sources)
     if not sources:
         raise ValueError("No RTL sources were provided")
+    data = _simulation_data(Path(data_root) if data_root is not None else Path.cwd(), data_files, data_dirs)
+    # Reject file and directory collisions, including case-insensitive Windows paths.
+    rtl_names = {os.path.normcase(name): name for name in sources}
+    data_names = {os.path.normcase(name): name for name in data}
+    all_names = rtl_names.keys() | data_names.keys()
+    if (rtl_names.keys() & data_names.keys() or len(data_names) != len(data)
+            or any(os.path.normcase(parent.as_posix()) in all_names
+                   for name in data for parent in PurePosixPath(name).parents)
+            or any(os.path.normcase(parent.as_posix()) in data_names
+                   for name in sources for parent in PurePosixPath(name).parents)):
+        raise ValueError("Simulation data paths collide with staged files")
 
     def run(mutant: Mapping[str, Any] | None = None) -> dict[str, Any]:
         with TemporaryDirectory(prefix="chipjudge-tb-") as directory:
@@ -213,8 +312,12 @@ def audit_testbench(
             for name, text in sources.items():
                 path = work / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                data = mutant["mutated_source"] if mutant is not None and name == mutant["source"] else text
-                path.write_bytes(data.encode("utf-8"))
+                contents = mutant["mutated_source"] if mutant is not None and name == mutant["source"] else text
+                path.write_bytes(contents.encode("utf-8"))
+            for name, contents in data.items():
+                path = work / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(contents)
             outcome = runner(work)
         if not isinstance(outcome, dict) or outcome.get("status") not in _RUNNER_OUTCOMES:
             raise ValueError("Runner returned an invalid outcome")
@@ -286,13 +389,14 @@ def make_simulation_runner(
         except FileExistsError as exc:
             raise ValueError("--keep-logs requires a new directory") from exc
     runs = count()
+    units = [_relative_name(name) for name in sources if not is_rtl_header(name)]
 
     def run(workdir: Path) -> dict[str, Any]:
         run_number = next(runs)
         with TemporaryDirectory(prefix="chipjudge-tb-logs-") as directory:
             logs = Path(directory) / "logs"
             try:
-                result = simulate(workdir, logs, sources=[workdir / _relative_name(name) for name in sources], **options)
+                result = simulate(workdir, logs, sources=[workdir / name for name in units], **options)
             finally:
                 if destination is not None and logs.is_dir():
                     saved = destination / ("baseline" if run_number == 0 else f"M{run_number:03d}")

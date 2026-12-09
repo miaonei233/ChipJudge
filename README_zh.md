@@ -4,13 +4,13 @@
 
 它可以作为 HWE-Bench、CirFix 或芯片团队内部回归集之上的确定性阅卷与因果证据链审计层。评测方沿用已有题库，通过可移植的 `task.json` 接入 RTL、波形和回归用例。
 
-[Version 0.3.0](pyproject.toml) · Python 3.10+ · [MIT License](LICENSE)
+[Version 0.4.0](pyproject.toml) · Python 3.10+ · [MIT License](LICENSE)
 
 [English](README.md) | **简体中文**
 
 ---
 
-## v0.3.0
+## v0.4.0
 
 [创建并运行本地任务](#创建并运行本地任务) · [用 VCD 或 FST 接入芯片仓库](#使用-vcd-或-fst-的只读工作区) · [绑定 Verdi FSDB 读取器](#synopsys-verdi-fsdb)
 
@@ -71,6 +71,12 @@ python -m chipjudge audit-tb --rtl dut.sv --max-mutants 12 --dry-run-mutants --o
 `--rtl-dir` 可查找 RTL 文件，`--task` 可读取任务配置。实际仿真时，通过 `--testbench tb.sv` 或任务的 `spec.testbench` 提供可信测试台，再选择 `--simulator icarus` 或 `--simulator verilator`，按需设置 `--top`。仿真运行失败视为击杀。编译错误从分母剔除，超时计入分母且不计为击杀。原始 RTL 基线必须通过。用 `--min-kill-rate` 设置阈值，用 `--report-md` 和 `--report-html` 导出离线报告。
 
 RTL 使用头文件或编译宏时，可运行 `chipjudge audit-tb -f filelist.f --dry-run-mutants`。Python 变异接口接收 `include_dirs` 和 `defines` 关键字参数。MCP 工作区的变异预览接收同名数组，包含目录以工作区为基准。变异位置限定在目标源文件内，避开头文件和宏展开。
+
+测试台需要读取固件或其他仿真数据时，可重复传入 `--data-file` 和 `--data-dir`。路径必须位于当前目录下。基线与各变异运行均在相同的相对路径下获得同一份数据快照。仅供仿真使用的宏可通过 `--tb-define` 传入。
+
+```bash
+chipjudge audit-tb -f filelist.f --testbench tb.sv --data-dir firmware --tb-define TB_MODE_SMOKE
+```
 
 [演示 06](examples/demo_06_tb_mutation_audit.py) 对比纯 Python 真值表测试与恒通过测试，生成四份报告，无需仿真器。
 
@@ -492,8 +498,9 @@ chipjudge/
 - [x] **v0.1.0：** Layer 0/1 Overlay 溯源与 `` `ifdef `` 宏栈核验、内容指纹并查集去重、对称 AB/BA 贝叶斯 Bradley–Terry 保守排序器、事务隔离 6 门控防作弊补丁守卫（字符串与跨行注释感知词法器、`$clog2` 可综合白名单、新鲜轨迹强校验、多文件异常回滚）与 `abstain` / `minimal_diff` 平局策略。
 - [x] **v0.2.0** 已提供确定性 AST 和波形校验、统一命令行及离线审计报告。
 - [x] **v0.3.0：** 黑盒边界三态与先验 X/Z 核验、`audit-tb` 确定性测试台变异审计、可插拔结构/FSDB 后端与 Verdi 模板、原生 `-f filelist.f`、`chipjudge-mcp --workspace` 只读工作区、`doctor`/`init-task` 及三平台 GitHub Actions CI。
+- [x] **v0.4.0：** 工业级 SoC 全面加固——线网内联赋值、`generate if` 死分支裁剪、位置参数与 `interface`/`modport` 依赖图、原生 FST 多位宽向量规范化、商用 SVA `bind` 子作用域消歧、条件编译宏栈安全扫描、多子系统联合驱动（`secondary_drivers`）与 `non_rtl` 诊断模式、跨文件轮询 `audit-tb`（支持 `--data-dir`/`--tb-define`）、MCP 只读波形检索/采样工具，以及面向 20 万行级大 SoC 的 `SourceManager` 单次注册性能优化。
 - [ ] 扩展更多 AST 前端适配、可插拔 SVA 覆盖率适配器与编译期检查优化。
-- [ ] **v0.4：** 容器化隔离评测模板（Docker / OCI），支持可复现的盲测多智能体 RTL 评测流水线。
+- [ ] **v0.5：** 容器化隔离评测模板（Docker / OCI），支持可复现的盲测多智能体 RTL 评测流水线。
 
 ---
 

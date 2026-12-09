@@ -381,6 +381,7 @@ def _rca_result(
                     wave_backend,
                     validated_chain,
                     ref_backend=ref_backend,
+                    instance_names=graph.waveform_instance_names(),
                 )
                 evidence["chain_temporal"] = temp_res
                 if temp_res["status"] == "CONTRADICTED":

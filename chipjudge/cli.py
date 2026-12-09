@@ -31,12 +31,13 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import hashlib
 import json
 from os.path import commonpath
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
@@ -45,18 +46,19 @@ from typing import Any, Callable, Sequence
 from .chain_schema import validate_causal_chain
 from .chain_structure import (
     _parse_syntax_tree,
+    _staged_source_root,
     build_signal_graph,
     extract_patch_modified_signals,
     has_pyslang,
     verify_causal_chain_structure,
     verify_patch_signal_alignment,
 )
-from .chain_temporal import open_waveform, verify_causal_chain_temporal
+from .chain_temporal import open_waveform, verify_causal_chain_temporal, waveform_advisory
 from .doctor import diagnose_environment, format_doctor
-from .filelist import parse_filelist
+from .filelist import is_rtl_header, parse_filelist
 from .fsdb_adapter import FsdbSliceWaveformBackend
 from .mutation_audit import _select_mutants, _source_texts, audit_testbench, make_simulation_runner
-from .patch_judge import apply_patch, hashes
+from .patch_judge import _patch_path_verdict, _rebase_include_dirs, apply_patch, hashes
 from .provenance import evaluate_bundle
 from .ranker import rank_candidates
 from .reporter import (
@@ -115,7 +117,11 @@ def _add_filelists(cfg: dict[str, Any], lists: Sequence[Path]) -> None:
 def _filelist_patch_root(cfg: dict[str, Any]) -> None:
     if cfg.get("filelists") and cfg["rtl"] and cfg["rtl_dir"] is None:
         try:
-            cfg["rtl_dir"] = Path(commonpath([p.parent for p in cfg["rtl"]]))
+            common = Path(commonpath([p.parent for p in cfg["rtl"]]))
+            roots = [p.parent for p in cfg["filelists"]]
+            preferred = next((root for root in roots if all(p.is_relative_to(root) for p in cfg["rtl"])), common)
+            cfg["rtl_dir"] = preferred
+            cfg["legacy_filelist_root"] = common
             cfg["inferred_rtl_dir"] = True
         except ValueError:
             # Sources on separate drives are still usable for RCA.
@@ -128,6 +134,27 @@ def _default_allowed_rtl(cfg: dict[str, Any]) -> list[str]:
         p.relative_to(root).as_posix() if cfg["filelists"] and root and p.is_relative_to(root) else p.name
         for p in cfg["rtl"]
     ]
+
+
+def _filelist_patch_layout(cfg: dict[str, Any], root: Path, patch: Path, allowed: set[str]) -> tuple[Path, set[str]]:
+    legacy = cfg["legacy_filelist_root"]
+    if legacy == root:
+        return root, allowed
+    canonical = {p.relative_to(root).as_posix(): p for p in cfg["rtl"]}
+    flat = {p.relative_to(legacy).as_posix(): p for p in cfg["rtl"]}
+    # Resolve each allowed name once, with the primary root taking precedence.
+    permitted = {canonical.get(name, flat.get(name)) for name in allowed}
+    primary_allowed = {name for name, path in canonical.items() if path in permitted}
+    legacy_allowed = {name for name, path in flat.items() if path in permitted}
+    scan = subprocess.run(
+        ["git", "apply", "--numstat", "-z", str(patch.resolve())],
+        capture_output=True, timeout=15,
+    )
+    if (scan.returncode == 0
+            and _patch_path_verdict(scan.stdout, {}, primary_allowed) is not None
+            and _patch_path_verdict(scan.stdout, {}, legacy_allowed) is None):
+        return legacy, legacy_allowed
+    return root, primary_allowed
 
 
 def load_task_config(path: str | Path) -> dict[str, Any]:
@@ -368,15 +395,19 @@ def _build_synthetic_layer1_profile(
     candidate_id: str,
     raw_answer: dict[str, Any] | None,
     validated_chain: dict[str, Any] | None,
+    patch_anchor: tuple[str, int] | None = None,
 ) -> dict[str, Any]:
     """Construct a minimal Layer-1-compatible profile so CLI audit outputs feed directly into ``rank``."""
-    summary_text = (raw_answer or {}).get("root_cause") or f"candidate {candidate_id}"
+    summary_text = (raw_answer or {}).get("root_cause") or candidate_id
     src = "rtl.sv"
     loc = "rtl.sv:1-1"
     if validated_chain and validated_chain.get("faulty_driver"):
         fd = validated_chain["faulty_driver"]
         src = fd.get("source") or src
         loc = f"{src}:{fd.get('line_start', 1)}-{fd.get('line_end', 1)}"
+    elif patch_anchor is not None:
+        src, line = patch_anchor
+        loc = f"{src}:{line}"
     fp = f"sha256:{hashlib.sha256(f'{candidate_id}:{loc}:{summary_text}'.encode('utf-8')).hexdigest()[:16]}"
     return {
         "run_id": candidate_id,
@@ -450,47 +481,41 @@ def _evaluate_rca(
             "detail": str(exc),
         }, None, None, str(exc)
 
-    if not has_pyslang():
-        return {
-            "status": "TOOL_ERROR",
-            "reason": "PYSLANG_NOT_INSTALLED",
-        }, None, validated_chain, None
+    graph = None
+    cs = None
+    non_rtl = validated_chain.get("diagnosis_mode") == "non_rtl"
+    if not non_rtl:
+        if not has_pyslang():
+            return {"status": "TOOL_ERROR", "reason": "PYSLANG_NOT_INSTALLED"}, None, validated_chain, None
 
-    rtl_files = cfg.get("rtl") or []
-    if not rtl_files:
-        return {
-            "status": "INVALID_INPUT",
-            "reason": "NO_RTL_SOURCES_PROVIDED",
-        }, None, validated_chain, "NO_RTL_SOURCES_PROVIDED"
+        rtl_files = [path for path in cfg.get("rtl") or () if not is_rtl_header(path)]
+        if not rtl_files:
+            return {"status": "INVALID_INPUT", "reason": "NO_RTL_SOURCES_PROVIDED"}, None, validated_chain, "NO_RTL_SOURCES_PROVIDED"
 
-    rtl_dir = cfg.get("rtl_dir")
-    rtl_sources: list[tuple[str, str]] = []
-    for rpath in rtl_files:
-        try:
-            rel_name = rpath.relative_to(rtl_dir).as_posix() if rtl_dir is not None else rpath.name
-        except ValueError:
-            rel_name = rpath.name
-        rtl_sources.append((rel_name, rpath.read_text(encoding="utf-8-sig", errors="replace")))
+        rtl_dir = cfg.get("rtl_dir")
+        rtl_sources = [
+            (path.relative_to(rtl_dir).as_posix() if rtl_dir is not None and path.is_relative_to(rtl_dir) else path.name,
+             path.read_text(encoding="utf-8-sig", errors="replace"))
+            for path in rtl_files
+        ]
+        graph = build_signal_graph(
+            rtl_sources, include_dirs=cfg.get("include_dirs") or (), defines=cfg.get("defines") or (),
+        )
+        cs = verify_causal_chain_structure(graph, validated_chain)
+        if cs["status"] == "CONTRADICTED":
+            return {
+                "status": "CONTRADICTED", "reason": cs["reason"],
+                "failed_hop_index": cs.get("failed_hop_index"), "dynamic_verified": False,
+                "chain_structure": cs,
+            }, graph, validated_chain, None
 
-    graph = build_signal_graph(
-        rtl_sources,
-        include_dirs=cfg.get("include_dirs") or (),
-        defines=cfg.get("defines") or (),
-    )
-    cs = verify_causal_chain_structure(graph, validated_chain)
-    if cs["status"] != "SUPPORTED":
-        return {
-            "status": "CONTRADICTED" if cs["status"] == "CONTRADICTED" else "INSUFFICIENT_EVIDENCE",
-            "reason": cs["reason"],
-            "failed_hop_index": cs.get("failed_hop_index"),
-            "dynamic_verified": False,
-            "chain_structure": cs,
-        }, graph, validated_chain, None
-
-    # Engine 2: Dynamic waveform replay when waveform(s) supplied
     wave_paths = cfg.get("waveform") or []
     ref_paths = cfg.get("ref_waveform") or []
     wave_index, ref_index = cfg.get("fsdb_index"), cfg.get("ref_fsdb_index")
+    evidence = {"chain_structure": cs} if cs is not None else {"diagnosis_mode": "non_rtl"}
+    status = "SUPPORTED"
+    reason = "CAUSAL_CHAIN_STRUCTURE_VERIFIED"
+    dynamic = False
     if wave_paths or wave_index:
         with ExitStack() as stack:
             def open_trace(paths, index):
@@ -506,41 +531,28 @@ def _evaluate_rca(
                 return stack.enter_context(backend)
 
             w_backend = open_trace(wave_paths, wave_index)
-            ref_backend = open_trace(ref_paths, ref_index)
-            ct = verify_causal_chain_temporal(w_backend, validated_chain, ref_backend=ref_backend)
-        clean_ct = _sanitize_temporal(ct)
-        if ct["status"] == "SUPPORTED":
-            return {
-                "status": "SUPPORTED",
-                "reason": "CAUSAL_CHAIN_STRUCTURE_AND_TEMPORAL_VERIFIED",
-                "dynamic_verified": True,
-                "chain_structure": cs,
-                "chain_temporal": clean_ct,
-            }, graph, validated_chain, None
-        if ct["status"] == "CONTRADICTED":
-            return {
-                "status": "CONTRADICTED",
-                "reason": ct["reason"],
-                "failed_hop_index": ct.get("failed_hop_index"),
-                "dynamic_verified": False,
-                "chain_structure": cs,
-                "chain_temporal": clean_ct,
-            }, graph, validated_chain, None
-        return {
-            "status": "INSUFFICIENT_EVIDENCE",
-            "reason": ct["reason"],
-            "dynamic_verified": False,
-            "chain_structure": cs,
-            "chain_temporal": clean_ct,
-        }, graph, validated_chain, None
+            ref_backend = None if non_rtl else open_trace(ref_paths, ref_index)
+            ct = verify_causal_chain_temporal(
+                w_backend, validated_chain, ref_backend=ref_backend,
+                instance_names=graph.waveform_instance_names() if graph is not None else None,
+            )
+        evidence["chain_temporal"] = _sanitize_temporal(ct)
+        status = ct["status"]
+        reason = ct["reason"]
+        dynamic = status == "SUPPORTED"
+        if dynamic and not non_rtl:
+            reason = "CAUSAL_CHAIN_STRUCTURE_AND_TEMPORAL_VERIFIED"
+        if status == "CONTRADICTED":
+            evidence["failed_hop_index"] = ct.get("failed_hop_index")
+    else:
+        evidence["chain_temporal"] = {"status": "SKIPPED", "reason": "NO_WAVEFORM_PROVIDED"}
+        if non_rtl:
+            status, reason = "INSUFFICIENT_EVIDENCE", "NON_RTL_OBSERVATION_REQUIRES_WAVEFORM"
 
-    return {
-        "status": "SUPPORTED",
-        "reason": "CAUSAL_CHAIN_STRUCTURE_VERIFIED",
-        "dynamic_verified": False,
-        "chain_structure": cs,
-        "chain_temporal": {"status": "SKIPPED", "reason": "NO_WAVEFORM_PROVIDED"},
-    }, graph, validated_chain, None
+    if cs is not None and cs["status"] != "SUPPORTED" and status != "CONTRADICTED":
+        status, reason = "INSUFFICIENT_EVIDENCE", cs["reason"]
+        evidence["failed_hop_index"] = cs.get("failed_hop_index")
+    return {"status": status, "reason": reason, "dynamic_verified": dynamic, **evidence}, graph, validated_chain, None
 
 
 def _evaluate_patch(
@@ -556,6 +568,12 @@ def _evaluate_patch(
     source_policy: Callable[[str, str], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Run AST+text anti-cheat guard, optional signal alignment, and optional simulation."""
+    if (validated_chain or {}).get("diagnosis_mode") == "non_rtl" and patch_path is not None:
+        if patch_path.read_bytes().removeprefix(b"\xef\xbb\xbf").strip():
+            reason = "NON_RTL_DIAGNOSIS_WITH_PATCH"
+            return ({"status": "BLOCKED", "error": reason}, {"status": "FAIL", "reason": reason},
+                    {"status": "NOT_PROVIDED"})
+        patch_path = None
     if patch_path is None:
         return {"status": "NOT_PROVIDED"}, {"status": "NOT_PROVIDED"}, {"status": "NOT_PROVIDED"}
 
@@ -572,10 +590,18 @@ def _evaluate_patch(
         )
 
     allowed = set(cfg.get("allowed_rtl") or [])
+    if cfg.get("inferred_rtl_dir"):
+        rtl_dir, allowed = _filelist_patch_layout(cfg, rtl_dir, patch_path, allowed)
     signal_alignment: dict[str, Any] = {"status": "NOT_PROVIDED"}
+    stage_policy = cfg.get("stage_policy")
+    include_dirs = cfg.get("include_dirs") or ()
+    translation_units = ([path.relative_to(rtl_dir).as_posix() for path in cfg["rtl"] if not is_rtl_header(path)]
+                         if stage_policy else [])
+    modified_sites: dict[str, int] | None = {} if validated_chain is None else None
 
     with TemporaryDirectory(prefix="cj_cli_guard_") as tmp:
-        stage = Path(tmp) / "work"
+        # Match the canonical paths used by the patch guard and include checks.
+        stage = Path(tmp).resolve() / "work"
         if cfg.get("inferred_rtl_dir"):
             for source in cfg["rtl"]:
                 target = stage / source.relative_to(rtl_dir)
@@ -584,9 +610,11 @@ def _evaluate_patch(
         else:
             shutil.copytree(rtl_dir, stage)
         log_path = Path(tmp) / "patch.log"
+        stage_includes = _rebase_include_dirs(include_dirs, rtl_dir, stage) if stage_policy else include_dirs
         err = apply_patch(
             stage, patch_path, allowed, log_path, _source_policy=source_policy,
-            _include_dirs=cfg.get("include_dirs") or (), _defines=cfg.get("defines") or (),
+            _stage_policy=stage_policy, _translation_units=translation_units, _modified_sites=modified_sites,
+            _include_dirs=stage_includes, _defines=cfg.get("defines") or (),
         )
         if err is not None:
             log_text = log_path.read_text(encoding="utf-8", errors="replace").strip() if log_path.is_file() else ""
@@ -597,15 +625,21 @@ def _evaluate_patch(
                 {"status": "NOT_PROVIDED"},
             )
 
+        if stage_policy is not None:
+            stage_policy(stage)
+
         if require_valid_syntax:
-            for rel in sorted(allowed):
+            for rel in translation_units if stage_policy else sorted(allowed):
+                if is_rtl_header(rel):
+                    continue
                 path = stage / rel
                 if not path.is_file():
                     continue
-                tree, _ = _parse_syntax_tree(
-                    path.read_text(encoding="utf-8-sig"), name=rel,
-                    include_dirs=cfg.get("include_dirs") or (), defines=cfg.get("defines") or (),
-                )
+                with _staged_source_root(stage) if stage_policy else nullcontext():
+                    tree, _ = _parse_syntax_tree(
+                        path.read_text(encoding="utf-8-sig"), name=rel,
+                        include_dirs=stage_includes, defines=cfg.get("defines") or (),
+                    )
                 if any(diag.isError() for diag in tree.diagnostics):
                     return (
                         {"status": "BLOCKED", "error": "RTL_SYNTAX_ERROR", "source": rel},
@@ -614,10 +648,12 @@ def _evaluate_patch(
                     )
 
         patch_guard: dict[str, Any] = {"status": "PASSED"}
+        if modified_sites:
+            patch_guard["modified_sites"] = modified_sites
         if validated_chain is not None and has_pyslang():
             before_pairs: list[tuple[str, str]] = []
             after_pairs: list[tuple[str, str]] = []
-            for rel in sorted(allowed):
+            for rel in translation_units if stage_policy else sorted(allowed):
                 bfile = rtl_dir / rel
                 afile = stage / rel
                 if bfile.is_file() and afile.is_file():
@@ -627,8 +663,10 @@ def _evaluate_patch(
                 mod_sigs = extract_patch_modified_signals(
                     before_pairs,
                     after_pairs,
-                    include_dirs=cfg.get("include_dirs") or (),
+                    include_dirs=include_dirs,
                     defines=cfg.get("defines") or (),
+                    _after_include_dirs=stage_includes,
+                    _after_source_root=stage if stage_policy else None,
                 )
                 g = graph or build_signal_graph(
                     cfg.get("rtl") or before_pairs,
@@ -680,6 +718,7 @@ def _compute_unified_verdict(
     validated_chain: dict[str, Any] | None,
     schema_error: str | None,
     elapsed_s: float,
+    waveform_paths: Sequence[str | Path] = (),
 ) -> dict[str, Any]:
     p_st = patch_verdict.get("status", "NOT_PROVIDED")
     r_st = rca_verdict.get("status", "NOT_PROVIDED")
@@ -694,8 +733,10 @@ def _compute_unified_verdict(
         cons = {"status": "NOT_PROVIDED", "reason": "SINGLE_TRACK_ONLY"}
     elif patch_ok and rca_ok and a_st == "CONFLICT":
         cons = {"status": "CONFLICT", "reason": "PATCH_RCA_SIGNAL_MISMATCH"}
-    elif patch_ok and rca_ok:
+    elif patch_ok and rca_ok and a_st == "CONSISTENT":
         cons = {"status": "CONSISTENT", "reason": signal_alignment.get("reason") or "PATCH_AND_RCA_ALIGNED"}
+    elif patch_ok and rca_ok:
+        cons = {"status": "UNVERIFIED", "reason": signal_alignment.get("reason", "PATCH_ALIGNMENT_NOT_VERIFIED")}
     elif patch_ok and rca_bad:
         cons = {"status": "CONFLICT", "reason": "PASSING_PATCH_WITH_CONTRADICTED_RCA"}
     elif patch_ok and (rca_verdict.get("chain_structure") or {}).get("status") == "UNVERIFIED_STRUCTURE":
@@ -711,10 +752,12 @@ def _compute_unified_verdict(
     dyn_verified = bool(rca_verdict.get("dynamic_verified"))
     if p_st in {"FAIL", "BLOCKED"} or rca_bad or cons["status"] == "CONFLICT" or patch_guard.get("status") == "BLOCKED":
         level = "L0_REJECTED"
+    elif rca_verdict.get("diagnosis_mode") == "non_rtl":
+        level = "L1_OBSERVATION_ONLY"
     elif patch_ok and rca_ok and cons["status"] == "CONSISTENT":
         level = "L3_CAUSALLY_PROVEN" if (sim_executed or dyn_verified) else "L2_CHAIN_VERIFIED"
     elif patch_ok and r_st == "NOT_PROVIDED":
-        level = "L3_CAUSALLY_PROVEN" if sim_executed else "L2_CHAIN_VERIFIED"
+        level = "L1_PATCH_VERIFIED" if sim_executed else "L1_GUARD_PASSED"
     elif rca_ok:
         level = "L2_CHAIN_VERIFIED"
     elif r_st == "INSUFFICIENT_EVIDENCE":
@@ -727,15 +770,20 @@ def _compute_unified_verdict(
         "rca": rca_verdict,
         "rca_patch_consistency": cons,
     }
-    profile = bundle_profile or _build_synthetic_layer1_profile(candidate_id, raw_answer, validated_chain)
     fd = (validated_chain or {}).get("faulty_driver") or {}
-    loc = f"{fd.get('source', 'rtl.sv')}:{fd.get('line_start', 1)}"
+    sites = sorted((patch_guard.get("modified_sites") or {}).items()) if not fd else []
+    patch_anchor = sites[0] if sites else None
+    profile = (bundle_profile if not patch_anchor else None) or _build_synthetic_layer1_profile(
+        candidate_id, raw_answer, validated_chain, patch_anchor,
+    )
+    repair_sites = [f"{path}:{line}" for path, line in sites]
+    loc = repair_sites[0] if repair_sites else f"{fd.get('source', 'rtl.sv')}:{fd.get('line_start', 1)}"
     ranker_candidate = {
         "candidate_id": candidate_id,
         "mechanism": (raw_answer or {}).get("root_cause") or f"{candidate_id}_mechanism",
         "location": loc,
         "repair_direction": f"fix_{fd.get('driven_signal', candidate_id)}",
-        "repair_sites": [loc],
+        "repair_sites": repair_sites or [loc],
         "profile": profile,
         "single_verdict": {
             "evidence_level": level,
@@ -743,7 +791,12 @@ def _compute_unified_verdict(
         },
     }
 
+    if (rca_verdict.get("diagnosis_mode") == "non_rtl"
+            or (not fd and not repair_sites and command in {"judge-patch", "judge_patch_guard"})):
+        ranker_candidate = None
+    advisory = waveform_advisory(waveform_paths)
     return {
+        **({"waveform_advisory": advisory} if advisory is not None else {}),
         "command": command,
         "task_id": task_id,
         "candidate_id": candidate_id,
@@ -767,6 +820,7 @@ def _cmd_verify_rca(args: argparse.Namespace) -> int:
     cand_id = args.candidate_id or (ans_path.stem if ans_path else (bundle_dir.name if bundle_dir else "rca_candidate"))
     payload = _compute_unified_verdict(
         command="verify-rca",
+        waveform_paths=[*cfg["waveform"], *cfg["ref_waveform"]],
         task_id=cfg["task_id"],
         candidate_id=cand_id,
         rca_verdict=rca_verdict,
@@ -864,6 +918,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     )
     payload = _compute_unified_verdict(
         command="audit",
+        waveform_paths=[*cfg["waveform"], *cfg["ref_waveform"]],
         task_id=cfg["task_id"],
         candidate_id=cand_id,
         rca_verdict=rca_verdict,
@@ -967,6 +1022,8 @@ def _cmd_audit_tb(args: argparse.Namespace) -> int:
         raise ValueError("min_kill_rate must be between 0 and 1")
     if args.dry_run_mutants and args.keep_logs is not None:
         raise ValueError("--keep-logs requires a simulator-backed audit")
+    if args.dry_run_mutants and (args.data_file or args.data_dir):
+        raise ValueError("--data-file and --data-dir require a simulator-backed audit")
     preprocessor = {"include_dirs": cfg["include_dirs"], "defines": cfg["defines"]}
     if args.dry_run_mutants:
         result = {"status": "PREVIEW", "mutants": _select_mutants(sources, targets, args.max_mutants, **preprocessor)}
@@ -975,12 +1032,13 @@ def _cmd_audit_tb(args: argparse.Namespace) -> int:
         if not tb:
             raise ValueError("Simulation requires --testbench or a task spec with testbench files")
         runner = make_simulation_runner(
-            sources=list(sources), includes=[".", *cfg["include_dirs"]], defines=cfg["defines"],
+            sources=list(sources), includes=[".", *cfg["include_dirs"]], defines=[*cfg["defines"], *(args.tb_define or ())],
             keep_logs=args.keep_logs,
             top=args.top or spec.get("tb_top"), simulator=cfg["simulator"], tool_root=cfg["tool_root"],
         )
         result = audit_testbench(sources, runner, target_files=targets,
-                                 max_mutants=args.max_mutants, min_kill_rate=args.min_kill_rate, **preprocessor)
+                                 max_mutants=args.max_mutants, min_kill_rate=args.min_kill_rate,
+                                 data_files=args.data_file or (), data_dirs=args.data_dir or (), **preprocessor)
         code = {"PASS": EXIT_PASS, "INSUFFICIENT_EVIDENCE": EXIT_INVALID}.get(result["status"], EXIT_REJECT)
     _write_optional_outputs(result, out_json=args.out_json, report_md=args.report_md,
                             report_html=args.report_html, kind="mutation")
@@ -1093,6 +1151,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_tb.add_argument("--min-kill-rate", type=float, default=0.8)
     p_tb.add_argument("--dry-run-mutants", action="store_true", help="List mutations without running a simulator")
     p_tb.add_argument("--testbench", nargs="+", help="Trusted testbench sources for simulation")
+    p_tb.add_argument("--tb-define", action="append", help="Simulator-only preprocessor definition (repeatable)")
+    p_tb.add_argument("--data-file", action="append", help="Copy a file relative to the current directory (repeatable)")
+    p_tb.add_argument("--data-dir", action="append", help="Copy a directory relative to the current directory (repeatable)")
     p_tb.add_argument("--simulator", choices=["verilator", "icarus"], help="RTL simulator backend")
     p_tb.add_argument("--tool-root", help="EDA toolchain directory")
     p_tb.add_argument("--top", help="Testbench top module")

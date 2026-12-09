@@ -19,7 +19,7 @@ from decimal import Decimal
 import json
 from pathlib import Path, PureWindowsPath
 import re
-from typing import Any
+from typing import Any, Callable
 
 from .chain_temporal import has_pylibfst
 from .filelist import parse_filelist
@@ -83,7 +83,7 @@ class Workspace:
         for name in paths:
             path = self.path(name)
             try:
-                parsed = parse_filelist(path, workspace_root=self.root)
+                parsed = parse_filelist(path, workspace_root=self.root, environment={"WORKSPACE_ROOT": str(self.root)})
             except (ValueError, OSError):
                 raise WorkspaceInputError("Invalid workspace filelist (check its paths, flags and nested lists)") from None
             rtl.extend(parsed["rtl"])
@@ -148,13 +148,12 @@ def _mask(text: str) -> str:
     return re.sub(r"[^\n]", " ", text)
 
 
-def _definition_bodies(code: str) -> tuple[set[str], list[tuple[int, int]]]:
-    declared, bodies = set(), []
+def _definition_bodies(code: str) -> list[tuple[int, int]]:
+    bodies = []
     end = 0
     for definition in _DEFINITION_HEAD.finditer(code):
         if definition.start() < end:
             continue
-        declared.add(definition[1])
         start = definition.end()
         newline = _DEFINITION_END.search(code, start)
         end = len(code) if newline is None else newline.start()
@@ -168,7 +167,7 @@ def _definition_bodies(code: str) -> tuple[set[str], list[tuple[int, int]]]:
             else:
                 start = end
         bodies.append((start, end))
-    return declared, bodies
+    return bodies
 
 
 def _check_macro_operators(
@@ -198,54 +197,117 @@ def _check_macro_operators(
         raise WorkspaceInputError("Verilog macro operators must appear in a macro replacement body")
 
 
-def _source_directives(text: str, *, allow_includes: bool) -> tuple[set[str], set[str], list[tuple[str, bool]]]:
-    declared, macros, includes = set(), set(), []
-    text = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    # Check physical source and continuations so a split token cannot hide a directive.
-    for source in dict.fromkeys((text, re.sub(r"\\\n", "", text))):
-        operators: list[re.Match[str]] = []
+_DIRECTIVE_ARG = re.compile(r"[ \t]+([A-Za-z_][A-Za-z0-9_$]*)")
+_CONDITIONALS = {"ifdef", "ifndef", "elsif", "else", "endif"}
 
-        def mask_lexeme(match: re.Match[str]) -> str:
-            if match.lastgroup == "operator":
-                operators.append(match)
-                return "!" * len(match[0])  # Keep separate tokens from merging across an operator.
-            return _mask(match[0])
 
-        code = _PREPROCESSOR_LEXEME.sub(mask_lexeme, source)
-        if '"' in code:
-            raise WorkspaceInputError("Malformed Verilog string")
-        names, bodies = _definition_bodies(code)
+def _checked_directives(source: str, *, allow_includes: bool):
+    operators: list[re.Match[str]] = []
+
+    def mask_lexeme(match: re.Match[str]) -> str:
+        if match.lastgroup == "operator":
+            operators.append(match)
+            return "!" * len(match[0])
+        return _mask(match[0])
+
+    code = _PREPROCESSOR_LEXEME.sub(mask_lexeme, source)
+    if '"' in code:
+        raise WorkspaceInputError("Malformed Verilog string")
+    bodies = _definition_bodies(code)
+    try:
         _check_macro_operators(source, code, bodies, operators)
-        declared.update(names)
-        uncommented = _PREPROCESSOR_LEXEME.sub(lambda m: _mask(m[0]) if m.lastgroup == "comment" else m[0], source)
-        for token in _PREPROCESSOR_TOKEN.finditer(code):
-            word = token[1]
-            if word == "include":
-                if not allow_includes:
-                    raise WorkspaceInputError("Disallowed or unresolved Verilog preprocessor directive")
-                start = code.rfind("\n", 0, token.start()) + 1
-                literal = _INCLUDE.match(uncommented, token.end())
-                if (code[start:token.start()].strip() or literal is None
-                        or any(lo <= token.start() < hi for lo, hi in bodies)):
-                    raise WorkspaceInputError("Workspace includes require a standalone literal path")
+    except WorkspaceInputError as exc:
+        raise WorkspaceInputError(f"Verilog macro operator: {exc}") from None
+    uncommented = _PREPROCESSOR_LEXEME.sub(lambda m: _mask(m[0]) if m.lastgroup == "comment" else m[0], source)
+    body_index = 0
+    for token in _PREPROCESSOR_TOKEN.finditer(code):
+        word = token[1]
+        pos = token.start()
+        while body_index < len(bodies) and bodies[body_index][1] <= pos:
+            body_index += 1
+        in_body = body_index < len(bodies) and bodies[body_index][0] <= pos
+        literal = None
+        if word == "include":
+            if not allow_includes:
+                raise WorkspaceInputError("Disallowed Verilog preprocessor directive `include")
+            start = code.rfind("\n", 0, pos) + 1
+            literal = _INCLUDE.match(uncommented, token.end())
+            if code[start:pos].strip() or literal is None or in_body:
+                raise WorkspaceInputError("`include requires a standalone literal path")
+        elif word in _BLOCKED_DIRECTIVES or word is None:
+            label = "`" + word if word is not None else "a bare backtick"
+            raise WorkspaceInputError(f"Disallowed Verilog preprocessor directive {label}")
+        elif in_body and (word in _CONDITIONALS or word in {"define", "undef"}):
+            raise WorkspaceInputError(f"Disallowed Verilog preprocessor directive `{word} inside a macro body")
+        arg = _DIRECTIVE_ARG.match(code, token.end())
+        yield word, arg[1] if arg else None, literal, in_body
+
+
+def _source_directives(
+    text: str, *, name: str, defined: set[str],
+    include: Callable[[str, bool, bool], None] | None = None, active: bool = True,
+) -> None:
+    """Validate every directive and track macro visibility in source order."""
+    text = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    joined = re.sub(r"\\\n", "", text)
+    try:
+        # Check joined spellings too, including containment of any newly
+        # exposed include literal. Macro state follows physical directives so
+        # a backslash in a line comment cannot suppress the following line.
+        if joined != text:
+            for _, _, literal, _ in _checked_directives(joined, allow_includes=include is not None):
+                if literal is not None:
+                    quoted, angled = literal.groups()
+                    include(quoted if quoted is not None else angled, angled is not None, False)
+        stack: list[tuple[bool, bool, bool]] = []
+        deferred = set()
+        visible = set(defined)
+        for word, operand, literal, in_body in _checked_directives(text, allow_includes=include is not None):
+            if word in {"ifdef", "ifndef", "elsif", "define", "undef"} and operand is None:
+                raise WorkspaceInputError(f"`{word} requires a macro name")
+            if word in {"ifdef", "ifndef"}:
+                selected = (operand in defined or operand in _BUILTIN_MACROS) == (word == "ifdef")
+                stack.append((active, selected, False))
+                active = active and selected
+            elif word in {"elsif", "else", "endif"}:
+                if not stack:
+                    raise WorkspaceInputError(f"Unmatched Verilog directive `{word}")
+                parent, selected, seen_else = stack.pop()
+                if word == "endif":
+                    active = parent
+                    continue
+                if seen_else:
+                    raise WorkspaceInputError(f"Unexpected Verilog directive `{word} after `else")
+                chosen = not selected and (word == "else" or operand in defined or operand in _BUILTIN_MACROS)
+                active = parent and chosen
+                stack.append((parent, selected or chosen, word == "else"))
+            elif word == "include":
                 quoted, angled = literal.groups()
-                includes.append((quoted if quoted is not None else angled, angled is not None))
-            elif word in _BLOCKED_DIRECTIVES or word is None:
-                raise WorkspaceInputError("Disallowed Verilog preprocessor directive")
-            elif word not in _SAFE_DIRECTIVES and word not in _BUILTIN_MACROS:
-                macros.add(word)
-    return declared, macros, list(dict.fromkeys(includes))
+                include(quoted if quoted is not None else angled, angled is not None, active)
+                visible.update(defined)
+            elif active:
+                if word == "define":
+                    defined.add(operand)
+                    visible.add(operand)
+                elif word == "undef":
+                    defined.discard(operand)
+                elif word not in _SAFE_DIRECTIVES and word not in _BUILTIN_MACROS and word not in defined:
+                    if in_body:
+                        deferred.add(word)
+                    else:
+                        raise WorkspaceInputError(f"Unresolved Verilog macro `{word}")
+        if stack:
+            raise WorkspaceInputError("Missing Verilog directive `endif")
+        unresolved = deferred - visible
+        if unresolved:
+            raise WorkspaceInputError(f"Unresolved Verilog macro `{min(unresolved)} in a macro body")
+    except WorkspaceInputError as exc:
+        raise WorkspaceInputError(f"{name}: {exc}") from None
 
 
-def require_inline_directives(text: str) -> None:
+def require_inline_directives(text: str, *, name: str = "rtl.sv") -> None:
     """Allow self-contained preprocessing while excluding external directives."""
-    declared, used, _ = _source_directives(text, allow_includes=False)
-    if not used <= declared:
-        raise WorkspaceInputError("Disallowed or unresolved Verilog preprocessor directive")
-
-
-def _workspace_directives(text: str) -> tuple[set[str], set[str], list[tuple[str, bool]]]:
-    return _source_directives(text, allow_includes=True)
+    _source_directives(text, name=name, defined=set())
 
 
 class WorkspaceRtl:
@@ -258,11 +320,9 @@ class WorkspaceRtl:
         self.defines = defines
         if not all(_DEFINE.fullmatch(value) and "\x00" not in value for value in defines):
             raise WorkspaceInputError("Invalid or unsafe workspace preprocessing define")
-        self.declared = {item.partition("=")[0] for item in defines}
+        self._predefines = {item.partition("=")[0] for item in defines}
         self.headers: set[str] = set()
-        self._scanned: set[str] = set()
         self._sources: set[str] = set()
-        self._patch_sources: set[str] = set()
         self.include_dirs = [stage / path.relative_to(workspace.root) for path in includes]
         for path in self.include_dirs:
             self._check_stage_path(path)
@@ -288,47 +348,58 @@ class WorkspaceRtl:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(text.encode("utf-8"))
 
-    def _check_sources(self, sources: dict[str, str]) -> None:
-        macros: set[str] = set()
-        pending = list(sources.items())
-        while pending:
-            name, text = pending.pop()
-            declared, used, includes = _workspace_directives(text)
-            self.declared.update(declared)
-            macros.update(used)
-            for raw, angled in includes:
-                parent = self.workspace.root / Path(name).parent
-                bases = self.includes if angled else [parent, *self.includes]
-                if not bases:
-                    _relative_path(raw)
-                    raise WorkspaceInputError("An angle-bracket include needs a configured workspace include directory")
-                found = False
-                for base in dict.fromkeys(bases):
-                    relative = _relative_path(raw)
-                    resolved = self.workspace.contained(base / relative)
-                    # Mirror the spelling used by the parser, including in-workspace aliases.
-                    stage_base = self.stage / base.relative_to(self.workspace.root)
-                    alias = (stage_base / relative).resolve()
-                    if not alias.is_relative_to(self.stage) or alias == self.stage:
-                        raise WorkspaceInputError("Include path escapes the staged workspace")
-                    if not resolved.is_file():
-                        continue
-                    found = True
-                    header = alias.relative_to(self.stage).as_posix()
-                    self.headers.add(header)
-                    if header in self._scanned or header in self._sources:
-                        continue
-                    self._scanned.add(header)
-                    content = read_workspace_rtl(resolved)
-                    self._write(header, content)
-                    pending.append((header, content))
-                if not found:
-                    raise WorkspaceInputError("A literal Verilog include was not found in the permitted workspace")
-        if not macros <= self.declared:
-            raise WorkspaceInputError("Disallowed or unresolved Verilog preprocessor directive")
+    def _check_sources(self, sources: dict[str, str], *, from_stage: bool = False) -> None:
+        contents = dict(sources)
+        active_includes: set[tuple[str, frozenset[str]]] = set()
 
-    def patch_policy(self, name: str, text: str) -> None:
-        self._patch_sources.add(name)
-        self._check_sources({name: text})
-        if self.headers & self._patch_sources:
-            raise WorkspaceInputError("Patching RTL that is also used as an include is unsupported")
+        def scan(name: str, defined: set[str], *, enabled: bool = True) -> None:
+            key = (name, frozenset(defined))
+            if key in active_includes or len(active_includes) >= 64:
+                raise WorkspaceInputError("Verilog include cycle or nesting limit at " + name)
+
+            def include(raw: str, angled: bool, active: bool) -> None:
+                try:
+                    relative = _relative_path(raw)
+                    parent = self.workspace.root / Path(name).parent
+                    bases = self.includes if angled else [parent, *self.includes]
+                    found = []
+                    for base in dict.fromkeys(bases):
+                        resolved = self.workspace.contained(base / relative)
+                        stage_base = self.stage / base.relative_to(self.workspace.root)
+                        alias = (stage_base / relative).resolve()
+                        if not alias.is_relative_to(self.stage) or alias == self.stage:
+                            raise WorkspaceInputError("Include path escapes the staged workspace")
+                        if not resolved.is_file():
+                            continue
+                        self._check_stage_path(alias)
+                        header = alias.relative_to(self.stage).as_posix()
+                        found.append(header)
+                        self.headers.add(header)
+                        if header not in contents:
+                            contents[header] = read_workspace_rtl(
+                                alias if from_stage and alias.is_file() else resolved,
+                            )
+                            self._write(header, contents[header])
+                    if not found and active:
+                        raise WorkspaceInputError("Literal file not found in the permitted workspace")
+                    if active:
+                        initial = defined.copy()
+                        for index, header in enumerate(dict.fromkeys(found)):
+                            scan(header, defined if index == 0 else initial.copy())
+                except WorkspaceInputError as exc:
+                    raise WorkspaceInputError(f"`include: {exc}") from None
+
+            active_includes.add(key)
+            try:
+                _source_directives(contents[name], name=name, defined=defined, include=include, active=enabled)
+            finally:
+                active_includes.remove(key)
+
+        for name in sources:
+            scan(name, self._predefines.copy(), enabled=Path(name).suffix.lower() not in {".vh", ".svh"})
+
+    def check_candidate(self, stage: Path) -> None:
+        candidate = WorkspaceRtl(self.workspace, stage, self.includes, self.defines)
+        candidate._sources.update(self._sources | self.headers)
+        sources = {name: read_workspace_rtl(stage / name) for name in candidate._sources}
+        candidate._check_sources(sources, from_stage=True)

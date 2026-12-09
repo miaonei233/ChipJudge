@@ -21,6 +21,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch as mock_patch
 
+from chipjudge.chain_structure import has_pyslang
 from chipjudge.logic_checks import _valid_ports
 from chipjudge.parameter_checks import _width_scenarios
 from chipjudge.patch_judge import (
@@ -375,6 +376,34 @@ class PatchGuardTests(unittest.TestCase):
         for bad in ("$finish", '$display("x")', f"{tick}UNRESOLVED", "force q", "q; d"):
             with self.subTest(bad=bad):
                 self.assertTrue(scan_rtl_diff_safety(before, after.replace("$past(cnt[1])", bad)))
+
+    @unittest.skipUnless(has_pyslang(), "pyslang is required for elaboration task recognition")
+    def test_generate_error_is_static_and_runtime_system_tasks_are_blocked(self) -> None:
+        before = "module unit_dut #(parameter WIDTH=4)(input a, output y);\nassign y=a;\nendmodule\n"
+        condition = 'if (WIDTH < 2) begin : bad_width\n $error("bad width %d", WIDTH);\nend\n'
+        self.assertEqual(scan_rtl_diff_safety(before, before.replace("endmodule", condition + "endmodule")), [])
+        for statement in (
+            'always_comb if (a) $error("runtime");',
+            'initial $finish;',
+            'always @(a) $stop;',
+            'if (WIDTH < 2) $error("%d", $time);',
+        ):
+            with self.subTest(statement=statement):
+                self.assertTrue(scan_rtl_diff_safety(before, before.replace("endmodule", statement + "\nendmodule")))
+
+    @unittest.skipUnless(has_pyslang(), "pyslang is required for elaboration task recognition")
+    def test_generate_if_and_case_elaboration_severity_tasks_stay_static(self) -> None:
+        base = "module guard_dut #(parameter DEPTH=2)(input a);\nendmodule\n"
+        for task, args in (("$fatal", '1, "bad depth"'), ("$warning", '"bad depth"'),
+                           ("$info", '"depth %d", DEPTH'), ("$error", '"bad depth"')):
+            elaboration = (f"if (DEPTH < 2) begin : g_bad\n  {task}({args});\nend\n"
+                           f"case (DEPTH)\n  0: {task}({args});\n  default: begin end\nendcase\n")
+            with self.subTest(task=task):
+                self.assertEqual(scan_rtl_diff_safety(base, base.replace("endmodule", elaboration+"endmodule")), [])
+        for invalid in ("initial $fatal(1);", "always @(a) $error(\"bad\");", "always @(a) $stop;",
+                        "always @(a) $finish;", 'if (DEPTH < 2) $warning("%d", $time);'):
+            with self.subTest(invalid=invalid):
+                self.assertTrue(scan_rtl_diff_safety(base, base.replace("endmodule", invalid+"\nendmodule")))
 
     def test_lint_non_regression_rules(self) -> None:
         log = "Warning: Wire dut.q is used but has no driver.\nERROR: Found 1 problems in 'check -assert'.\n"

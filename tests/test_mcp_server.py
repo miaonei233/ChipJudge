@@ -12,6 +12,7 @@
 
 """Test the ChipJudge MCP server using memory streams and subprocess stdio."""
 
+from contextlib import contextmanager
 from difflib import unified_diff
 from io import StringIO
 import json
@@ -23,7 +24,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch as mock_patch
 
-from chipjudge import has_pylibfst, has_pyslang
+from chipjudge import chain_temporal, has_pylibfst, has_pyslang
 from chipjudge._mcp_workspace import Workspace
 from chipjudge.mcp_server import serve
 
@@ -83,6 +84,7 @@ def _call(name, request_id, **args):
 
 
 def _result(response):
+    assert "error" not in response, response
     assert not response["result"]["isError"], response
     return json.loads(response["result"]["content"][0]["text"])
 
@@ -101,6 +103,98 @@ class McpServerTests(unittest.TestCase):
         for tool in tools:
             self.assertTrue(tool["annotations"]["readOnlyHint"])
             self.assertFalse(tool["inputSchema"]["additionalProperties"])
+
+    def test_schema_describes_nested_chain_and_malformed_chain_is_tool_error(self):
+        invalid = {**CHAIN, "violation": {**CHAIN["violation"], "time": 10}}
+        replies = _memory([
+            *START, _request("tools/list", 2),
+            _call("verify_rca", 3, rtl_sources={"dut.sv": SOURCE}, causal_chain=invalid),
+            _call("verify_rca", 4, rtl_sources={"dut.sv": SOURCE}, causal_chain=[]),
+        ])
+        tools = {tool["name"]: tool["inputSchema"] for tool in replies[1]["result"]["tools"]}
+        contract = tools["chipjudge_verify_rca"]["properties"]["causal_chain"]
+        self.assertFalse(contract["additionalProperties"])
+        self.assertEqual(set(contract["properties"]), {
+            "trigger", "faulty_driver", "hops", "violation", "fix_anchor",
+            "secondary_drivers", "diagnosis_mode", "temporal",
+        })
+        self.assertEqual(set(contract["properties"]["hops"]["items"]["required"]),
+                         {"from_signal", "to_signal", "edge_kind"})
+        for reply in replies[2:]:
+            self.assertTrue(reply["result"]["isError"])
+            self.assertNotIn("ranker_candidate", json.dumps(reply))
+            self.assertNotIn("rtl.sv:1", json.dumps(reply))
+        self.assertIn("time_ns", replies[2]["result"]["content"][0]["text"])
+
+    def test_non_rtl_observations_replay_without_sources_or_a_patch(self):
+        chain = {"diagnosis_mode": "non_rtl",
+                 "violation": {"signal": "y", "time_ns": 10, "actual": 1},
+                 "temporal": [{"signal": "a", "time_ns": 0, "value": 0}]}
+        wrong = {**chain, "temporal": [{"signal": "a", "time_ns": 0, "value": 1}]}
+        with mock_patch("chipjudge.mcp_server.has_pyslang", return_value=False):
+            replies = _memory([
+                *START,
+                _call("verify_rca", 2, causal_chain=chain, waveform_vcd=VCD),
+                _call("audit_public", 3, causal_chain=chain, waveform_vcd=VCD, patch=" \n"),
+                _call("audit_public", 4, causal_chain=chain, waveform_vcd=VCD, patch=PATCH),
+                _call("verify_rca", 5, causal_chain=wrong, waveform_vcd=VCD),
+            ])
+        observed, audited, prohibited, refuted = map(_result, replies[1:])
+        for result in (observed, audited):
+            self.assertEqual(result["evidence_level"], "L1_OBSERVATION_ONLY")
+            self.assertEqual(result["verdicts"]["rca"]["reason"], "NON_RTL_OBSERVATION_VERIFIED")
+            self.assertEqual(result["verdicts"]["rca"]["chain_temporal"]["replayed_count"], 2)
+            self.assertEqual(result["verdicts"]["patch"]["status"], "NOT_PROVIDED")
+            self.assertIsNone(result["ranker_candidate"])
+        self.assertEqual(prohibited["patch_guard"]["error"], "NON_RTL_DIAGNOSIS_WITH_PATCH")
+        self.assertEqual(prohibited["evidence_level"], "L0_REJECTED")
+        self.assertEqual(refuted["verdicts"]["rca"]["reason"], "NON_RTL_OBSERVATION_VALUE_MISMATCH")
+        self.assertEqual(refuted["evidence_level"], "L0_REJECTED")
+
+    @unittest.skipUnless(has_pyslang(), "AST extra is required")
+    def test_joint_audit_aligns_both_subsystem_drivers(self):
+        other = SOURCE.replace("module dut(", "module helper(").replace("output logic y", "output logic z").replace("assign y", "assign z")
+        diff = PATCH + "".join(unified_diff(
+            other.splitlines(keepends=True), other.replace("a & b", "a | b").splitlines(keepends=True),
+            fromfile="a/helper.sv", tofile="b/helper.sv",
+        ))
+        secondary = {"source": "helper.sv", "module": "helper", "line_start": 2, "driven_signal": "z"}
+        chain = {**CHAIN, "secondary_drivers": [secondary]}
+        args = {"rtl_sources": {"dut.sv": SOURCE, "helper.sv": other}, "waveform_vcd": VCD}
+        good, partial, refuted = map(_result, _memory([
+            *START,
+            _call("audit_public", 2, causal_chain=chain, patch=diff, **args),
+            _call("audit_public", 3, causal_chain=chain, patch=PATCH, **args),
+            _call("audit_public", 4, causal_chain={**chain, "secondary_drivers": [{**secondary, "line_start": 1}]},
+                  patch=diff, **args),
+        ])[1:])
+        self.assertEqual(good["evidence_level"], "L3_CAUSALLY_PROVEN")
+        self.assertEqual(good["signal_alignment"]["matched_signals"], ["dut.y", "helper.z"])
+        self.assertEqual(partial["signal_alignment"]["unaligned_driver_indices"], [1])
+        self.assertEqual(partial["evidence_level"], "L2_CHAIN_VERIFIED")
+        self.assertEqual(refuted["evidence_level"], "L0_REJECTED")
+        self.assertEqual(refuted["verdicts"]["rca"]["chain_structure"]["secondary_driver_checks"][0]["status"],
+                         "CONTRADICTED")
+        # Even when a shared top-level bus couples both modules, a 1-module patch must not align the untouched driver.
+        top = "module top(input logic a, b, output logic y, z);\n  dut u0(.a(a), .b(b), .y(y));\n  helper u1(.a(y), .b(b), .z(z));\nendmodule\n"
+        coupled = _result(_memory([
+            *START,
+            _call("audit_public", 5, causal_chain=chain, patch=PATCH,
+                  rtl_sources={"dut.sv": SOURCE, "helper.sv": other, "top.sv": top}, waveform_vcd=VCD),
+        ])[-1])
+        self.assertEqual(coupled["signal_alignment"]["reason"], "JOINT_DRIVER_ALIGNMENT_INCOMPLETE")
+        self.assertEqual(coupled["signal_alignment"]["unaligned_driver_indices"], [1])
+        self.assertEqual(coupled["evidence_level"], "L2_CHAIN_VERIFIED")
+
+    @unittest.skipUnless(has_pyslang(), "AST extra is required")
+    def test_public_audit_profile_defaults_to_candidate_id_and_keeps_explicit_root_cause(self):
+        args = {"rtl_sources": {"dut.sv": SOURCE}, "causal_chain": CHAIN, "patch": PATCH}
+        plain, explained = map(_result, _memory([
+            *START, _call("audit_public", 2, **args),
+            _call("audit_public", 3, root_cause="Incorrect operand selection", **args),
+        ])[1:])
+        self.assertEqual(plain["ranker_candidate"]["profile"]["root_cause"], "candidate")
+        self.assertEqual(explained["ranker_candidate"]["profile"]["root_cause"], "Incorrect operand selection")
 
     def test_protocol_and_tool_arguments_errors(self):
         requests = [
@@ -152,6 +246,27 @@ class McpServerTests(unittest.TestCase):
         ranked = _result(_memory([*START, _call("rank", 7, candidates=[audit])])[-1])
         self.assertEqual(ranked["leader"], audit["candidate_id"])
 
+
+    @unittest.skipUnless(has_pyslang(), "pyslang is required for static syntax checks")
+    def test_patch_guard_uses_first_modified_line_and_real_repair_sites(self):
+        source = "// context before changed code\n" + SOURCE
+        after = source.replace("a & b", "a | b")
+        diff = "".join(
+            line
+            for name in ("bus/a.sv", "bus/z.sv")
+            for line in unified_diff(source.splitlines(keepends=True), after.splitlines(keepends=True),
+                                     fromfile=f"a/{name}", tofile=f"b/{name}")
+        )
+        replies = _memory([
+            *START, _call("judge_patch_guard", 2, rtl_sources={"bus/a.sv": source, "bus/z.sv": source}, patch=diff),
+        ])
+        payload = _result(replies[1])
+        self.assertEqual(payload["patch_guard"]["status"], "PASSED")
+        candidate = payload["ranker_candidate"]
+        self.assertEqual(candidate["location"], "bus/a.sv:3")
+        self.assertEqual(candidate["repair_sites"], ["bus/a.sv:3", "bus/z.sv:3"])
+        self.assertEqual(candidate["profile"]["evidence_findings"][0]["source"], "bus/a.sv")
+        self.assertNotIn("rtl.sv:1", repr(candidate))
 
     @unittest.skipUnless(has_pyslang(), "pyslang is required for static syntax checks")
     def test_static_patch_guard_rejects_patched_rtl_syntax_error(self):
@@ -232,7 +347,144 @@ class McpWorkspaceTests(unittest.TestCase):
         self.assertNotIn("cj_cli_guard_", proc.stdout)
         return {reply["id"]: reply for reply in map(json.loads, proc.stdout.splitlines())}
 
-    @unittest.skipUnless(has_pyslang() and has_pylibfst(), "AST and native FST extras are required")
+    def test_workspace_waveform_list_and_queries_are_bounded_and_read_only(self):
+        source = VCD.replace("$upscope $end", "$upscope $end\n$scope module alt $end\n"
+                             "$var wire 1 % y $end\n$upscope $end")
+        source = source.replace("0#", "0#\n1%")
+        self.put("trace.vcd", source)
+        snapshot = self.snapshot()
+        wave = {"waveform_paths": ["trace.vcd"]}
+        replies = _memory([
+            *START, _request("tools/list", 2),
+            _call("waveform_signals", 3, **wave, keyword="Y", limit=1),
+            _call("waveform_signals", 4, **wave, prefix="dut."),
+            _call("waveform_query", 5, **wave, signal="dut.y", time_ns=10),
+            _call("waveform_query", 6, **wave, signal="dut.y", start_ns=0, end_ns=10, limit=1),
+            _call("waveform_query", 7, **wave, signal="y", time_ns=10),
+            _call("waveform_query", 8, **wave, signal="dut.y", start_ns=10, end_ns=0),
+            _call("waveform_signals", 9, waveform_paths=["../trace.vcd"]),
+        ], workspace=Workspace(self.root))
+        tools = {tool["name"]: tool["inputSchema"] for tool in replies[1]["result"]["tools"]}
+        self.assertIn("chipjudge_waveform_query", tools)
+        guard = tools["chipjudge_judge_patch_guard"]["properties"]
+        self.assertFalse({"waveform_paths", "fsdb_index", "ref_waveform_paths", "ref_fsdb_index"} & guard.keys())
+        self.assertEqual(_result(replies[2]), {"signals": ["alt.y"], "total": 2, "truncated": True})
+        self.assertEqual(_result(replies[3])["signals"], ["dut.a", "dut.y"])
+        self.assertEqual(_result(replies[4])["value"], "1")
+        self.assertEqual(_result(replies[5])["transitions"], [{"time_ns": 0, "value": "0"}])
+        self.assertTrue(_result(replies[5])["truncated"])
+        for reply in replies[6:]:
+            self.assertEqual(reply["error"]["code"], -32602)
+        self.assertIn("WAVEFORM_SIGNAL_AMBIGUOUS", replies[6]["error"]["message"])
+        self.assertIn("alt.y, dut.y", replies[6]["error"]["message"])
+        self.assertNotIn(str(self.root), json.dumps(replies))
+        self.assertEqual(self.snapshot(), snapshot)
+        disabled = _memory([*START, _call("waveform_signals", 2, **wave)])
+        self.assertIn("--workspace", disabled[1]["error"]["message"])
+
+    @unittest.skipUnless(has_pylibfst(), "FST extra is required")
+    def test_native_fst_space_before_vector_range_round_trips_through_queries(self):
+        fixture = (Path(__file__).resolve().parent / "fixtures" / "counter.fst").read_bytes()
+        self.put("counter.fst", fixture)
+        native = chain_temporal.pylibfst.get_scopes_signals
+
+        def names_with_range(handle):
+            scopes, signals = native(handle)
+            return scopes, {(chain_temporal._canonical_path(name) + " [7:0]"
+                             if chain_temporal._canonical_path(name).endswith(".cnt") else name): ident
+                            for name, ident in signals.items()}
+
+        args = {"waveform_paths": ["counter.fst"]}
+        with mock_patch.object(chain_temporal.pylibfst, "get_scopes_signals", side_effect=names_with_range):
+            answers = _memory([
+                *START,
+                _call("waveform_signals", 2, **args, keyword="cnt"),
+                _call("waveform_query", 3, **args, signal="tb_counter.u_dut.cnt [7:0]", time_ns=30),
+                _call("waveform_query", 4, **args, signal="tb_counter.u_dut.cnt", start_ns=20, end_ns=40),
+            ], workspace=Workspace(self.root))
+        paths = _result(answers[1])["signals"]
+        self.assertIn("tb_counter.u_dut.cnt", paths)
+        self.assertTrue(all(path == path.strip() and "[" not in path for path in paths))
+        result = _result(answers[2])
+        self.assertEqual((result["signal"], result["value"]), ("tb_counter.u_dut.cnt", "00000010"))
+        transitions = _result(answers[3])["transitions"]
+        self.assertEqual((result["value_hex"], result["value_uint"]), ("0x02", 2))
+        self.assertIn({"time_ns": 30, "value": "00000010", "value_hex": "0x02", "value_uint": 2}, transitions)
+
+    @unittest.skipUnless(has_pyslang(), "AST extra is required")
+    def test_waveform_advisory_is_read_only_and_returns_no_workspace_path(self):
+        self.put("dut.sv", SOURCE)
+        self.put("trace.vcd", VCD + " " * 5_000_000)
+        workspace = Workspace(self.root)
+        answers = _memory([
+            *START,
+            _call("verify_rca", 2, rtl_files=["dut.sv"], causal_chain=CHAIN, waveform_paths=["trace.vcd"]),
+            _call("waveform_query", 3, signal="dut.y", time_ns=10, waveform_paths=["trace.vcd"]),
+        ], workspace=workspace)
+        audit, point = (_result(reply) for reply in answers[1:])
+        self.assertEqual(audit["verdicts"]["rca"]["status"], "SUPPORTED")
+        self.assertEqual(point["value"], "1")
+        self.assertEqual(audit["waveform_advisory"], point["waveform_advisory"])
+        self.assertEqual(audit["waveform_advisory"]["code"], "LARGE_VCD")
+        self.assertNotIn(str(self.root), repr(answers))
+
+    @unittest.skipUnless(has_pyslang(), "AST extra is required")
+    def test_workspace_patch_accepts_noncanonical_temporary_path(self):
+        source = f'{chr(96)}include <opts.svh>\n' + SOURCE
+        self.put("rtl/dut.sv", source)
+        self.put("inc/opts.svh", "")
+        changed = source.replace("a & b", "a ^ b")
+        patch = "".join(unified_diff(source.splitlines(keepends=True), changed.splitlines(keepends=True),
+                                     fromfile="a/rtl/dut.sv", tofile="b/rtl/dut.sv"))
+        before = self.snapshot()
+
+        @contextmanager
+        def aliased_temp(*args, **kwargs):
+            with TemporaryDirectory(*args, **kwargs) as tmp:
+                detour = Path(tmp) / "detour"
+                detour.mkdir()
+                yield str(detour / "..")
+
+        with mock_patch("chipjudge.cli.TemporaryDirectory", aliased_temp), \
+                mock_patch("chipjudge.patch_judge.TemporaryDirectory", aliased_temp):
+            response = _memory([*START, _call("judge_patch_guard", 2, rtl_files=["rtl/dut.sv"],
+                                             include_dirs=["inc"], patch=patch)],
+                               workspace=Workspace(self.root))[-1]
+        self.assertEqual(_result(response)["patch_guard"]["status"], "PASSED")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_included_header_patch_checks_candidate_unit_and_keeps_workspace_read_only(self):
+        tick = chr(96)
+        source = (f'{tick}include <opts.svh>\n' + SOURCE.replace("a & b", f"a & {tick}MASK").replace(
+            "endmodule", f"assert property (@(posedge a) y == {tick}LIMIT);\nendmodule"))
+        initial = f"{tick}define MASK 1'b1\n{tick}define LIMIT 1'b1\n"
+        self.put("rtl/dut.sv", source)
+        self.put("inc/opts.svh", initial)
+        self.put("files.f", "+incdir+inc\ninc/opts.svh\nrtl/dut.sv\n")
+        snapshot = self.snapshot()
+
+        def patch_for(after):
+            return "".join(unified_diff(initial.splitlines(keepends=True), after.splitlines(keepends=True),
+                                        fromfile="a/inc/opts.svh", tofile="b/inc/opts.svh"))
+
+        responses = _memory([
+            *START,
+            _call("judge_patch_guard", 2, filelist="files.f", allowed_rtl=["inc/opts.svh"],
+                  patch=patch_for(initial.replace("MASK 1'b1", "MASK 1'b0"))),
+            _call("judge_patch_guard", 3, filelist="files.f", allowed_rtl=["inc/opts.svh"],
+                  patch=patch_for(initial.replace("LIMIT 1'b1", "LIMIT 1'b0"))),
+            _call("judge_patch_guard", 4, filelist="files.f", allowed_rtl=["inc/opts.svh"],
+                  patch=patch_for(initial + f'{tick}include "../escape.svh"\n')),
+        ], workspace=Workspace(self.root))
+        verified = _result(responses[1])
+        self.assertEqual(verified["patch_guard"]["status"], "PASSED")
+        self.assertEqual(verified["evidence_level"], "L1_GUARD_PASSED")
+        self.assertIsInstance(verified["elapsed_s"], float)
+        self.assertEqual(_result(responses[2])["patch_guard"]["error"], "UNSAFE_RTL_TOKEN")
+        self.assertEqual(responses[3]["error"]["code"], -32602)
+        self.assertEqual(self.snapshot(), snapshot)
+
+    @unittest.skipUnless(has_pyslang() and has_pylibfst(), "AST and FST extras are required")
     def test_stdio_workspace_filelist_include_fst_verify_and_audit(self):
         tick = chr(96)
         source = ("module counter(input logic clk, rst_n, output logic [7:0] cnt);\n"
@@ -459,6 +711,55 @@ class McpWorkspaceTests(unittest.TestCase):
         self.assertEqual(replies[5]["error"]["code"], -32602)
         self.assertEqual(replies[6]["error"]["code"], -32602)
         self.assertEqual(self.snapshot(), before)
+
+    @unittest.skipUnless(has_pyslang(), "AST extra is required")
+    def test_conditional_macros_use_active_definitions_and_report_relative_diagnostics(self):
+        tick = chr(96)
+        header = f"{tick}define FEATURE\n"
+        rtl = (f'{tick}include "opts.svh"\n{tick}ifdef OPTIONAL\n  {tick}OPTIONAL u();\n'
+               f'{tick}elsif FEATURE\n  {tick}ifndef SUPPRESS\n    {tick}define EXPR a\n'
+               f'  {tick}else\n    {tick}UNUSED\n  {tick}endif\n'
+               f'{tick}else\n  {tick}UNUSED_OTHER\n{tick}endif\n'
+               + SOURCE.replace("a & b", f"{tick}EXPR & b"))
+        self.put("rtl/opts.svh", header)
+        self.put("filelist.f", "+define+FLAG\nrtl/dut.sv\n")
+        self.put("rtl/dut.sv", rtl)
+        line = next(index for index, text in enumerate(rtl.splitlines(), 1) if "assign y" in text)
+        chain = {**CHAIN, "faulty_driver": {**CHAIN["faulty_driver"], "source": "rtl/dut.sv",
+                                           "line_start": line, "line_end": line}}
+        reply = _memory([*START, _call("verify_rca", 2, filelist="filelist.f", waveform_vcd=VCD,
+                                      causal_chain=chain)], workspace=Workspace(self.root))[-1]
+        self.assertEqual(_result(reply)["verdicts"]["rca"]["status"], "SUPPORTED")
+        for fragment, diagnostic in (
+            (f"{tick}define TOP 1\n{tick}undef TOP\n{tick}TOP\n", "`TOP"),
+            (f'{tick}ifdef OPTIONAL\n{tick}include "../../escape.svh"\n{tick}endif\n', "`include"),
+            (f'{tick}ifdef OPTIONAL\n{tick}pragma hidden\n{tick}endif\n', "`pragma"),
+            (f'{tick}ifdef FLAG\n{tick}UNDEFINED_LIVE\n{tick}endif\n', "`UNDEFINED_LIVE"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                self.put("rtl/dut.sv", rtl + fragment)
+                bad = _memory([*START, _call("verify_rca", 2, filelist="filelist.f", causal_chain=CHAIN)],
+                              workspace=Workspace(self.root))[-1]
+                self.assertEqual(bad["error"]["code"], -32602)
+                self.assertIn("rtl/dut.sv", bad["error"]["message"])
+                self.assertIn(diagnostic, bad["error"]["message"])
+                self.assertNotIn(str(self.root), bad["error"]["message"])
+
+    def test_waveform_catalog_describes_formats_and_unknown_vector_keeps_binary_value(self):
+        self.put("vec.vcd", "$timescale 1ns $end\n$scope module unit $end\n"
+                            "$var wire 4 ! data [3:0] $end\n$upscope $end\n$enddefinitions $end\n#0\nb1x0z !\n")
+        replies = _memory([
+            *START, _request("tools/list", 2),
+            _call("waveform_query", 3, waveform_paths=["vec.vcd"], signal="unit.data", time_ns=0),
+        ], workspace=Workspace(self.root))
+        for descriptor in replies[1]["result"]["tools"]:
+            if descriptor["name"] in {"chipjudge_verify_rca", "chipjudge_audit_public",
+                                      "chipjudge_waveform_signals", "chipjudge_waveform_query"}:
+                self.assertTrue(all(fmt in descriptor["description"] for fmt in ("VCD", "FST", "FSDB")))
+        result = _result(replies[2])
+        self.assertEqual(result["value"], "1x0z")
+        self.assertIsNone(result.get("value_uint"))
+        self.assertIsNone(result.get("value_hex"))
 
     @unittest.skipUnless(has_pyslang(), "AST extra is required")
     def test_workspace_and_inline_accept_ieee_macro_operators(self):

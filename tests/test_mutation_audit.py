@@ -17,6 +17,7 @@ from io import StringIO
 import json
 from pathlib import Path
 import re
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -25,6 +26,8 @@ from chipjudge import (
     audit_testbench, cli_main, generate_rtl_mutants, has_pyslang,
     make_simulation_runner, render_mutation_html, render_mutation_markdown,
 )
+
+from chipjudge.mutation_audit import _parse_syntax_tree, _select_mutants
 
 
 RTL = """\
@@ -56,6 +59,60 @@ HEADER = '`define MACRO_OP ^\nassign header_y = a | b;\n'
 
 @unittest.skipUnless(has_pyslang(), "pyslang is required for mutation generation")
 class MutationAuditTests(unittest.TestCase):
+    def test_simulation_data_is_snapshotted_into_each_workspace_and_escape_is_rejected(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / "firmware" / "images").mkdir(parents=True)
+            image = root / "firmware" / "images" / "boot.hex"
+            image.write_bytes(b"cafebabe\n")
+            config = root / "config.bin"
+            config.write_bytes(b"\x00\xff")
+            calls = []
+
+            def runner(work):
+                local = work / "firmware" / "images" / "boot.hex"
+                self.assertEqual(local.read_bytes(), b"cafebabe\n")
+                self.assertEqual((work / "config.bin").read_bytes(), b"\x00\xff")
+                local.write_bytes(b"scratch")
+                calls.append(work)
+                return {"status": "PASS" if len(calls) == 1 else "FAIL"}
+
+            result = audit_testbench({"dut.sv": RTL}, runner, data_root=root, data_dirs=["firmware"],
+                                     data_files=[config], max_mutants=2)
+            self.assertEqual(result["counts"]["killed"], 2)
+            self.assertEqual(len(set(calls)), 3)
+            self.assertEqual(image.read_bytes(), b"cafebabe\n")
+            with self.assertRaisesRegex(ValueError, "inside the data root"):
+                audit_testbench({"dut.sv": RTL}, runner, data_root=root, data_files=["../escape"])
+            with self.assertRaisesRegex(ValueError, "not found.*missing"):
+                audit_testbench({"dut.sv": RTL}, runner, data_root=root, data_dirs=["missing"])
+            with self.assertRaisesRegex(ValueError, "collide"):
+                audit_testbench({"config.bin": RTL}, runner, data_root=root, data_files=[config])
+
+    def test_round_robin_preview_parses_only_candidate_budget(self):
+        sources = {
+            name: f"module {name[:-3]}(input a,b,c, output y); assign y=(a & b) | c; endmodule"
+            for name in ("c.sv", "a.sv", "b.sv")
+        }
+        with patch("chipjudge.mutation_audit._parse_syntax_tree", wraps=_parse_syntax_tree) as parse:
+            selected = _select_mutants(sources, None, 4)
+            self.assertEqual(parse.call_count, 7)  # One base parse per file, then four candidate parses.
+        self.assertEqual([item["source"] for item in selected], ["a.sv", "b.sv", "c.sv", "a.sv"])
+        self.assertEqual([item["mutant_id"] for item in selected], ["M001", "M002", "M003", "M004"])
+
+    def test_generated_diff_applies_with_multiline_site_and_no_final_newline(self):
+        source = ("module dut(input logic a,b, output logic y);\n"
+                  "always_comb if (a\n  && b) y = 1'b0; else y = 1'b1;\nendmodule")
+        mutant = next(m for m in generate_rtl_mutants(source, filename="dut.sv") if m["kind"] == "invert_condition")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "dut.sv").write_bytes(source.encode("utf-8"))
+            result = subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "-"],
+                                    cwd=root, input=mutant["diff"].encode("utf-8"),
+                                    capture_output=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((root / "dut.sv").read_bytes(), mutant["mutated_source"].encode("utf-8"))
+
     def test_mutants_are_deterministic_and_preserve_exempt_sites(self):
         mutants = generate_rtl_mutants(RTL, filename="dut.sv")
         self.assertEqual(mutants, generate_rtl_mutants(RTL, filename="dut.sv"))
