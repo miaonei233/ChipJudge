@@ -53,6 +53,7 @@ from typing import Any, Callable, Iterable, Sequence
 from .chain_structure import (
     _analyze_rtl_ast_safety_detail, _is_module_instantiation, _staged_source_root, analyze_rtl_ast_safety, has_pyslang,
 )
+from .filelist import is_rtl_header
 from .logic_checks import check_combinational_logic
 from .parameter_checks import check_parameter_widths
 from .provenance import evaluate_bundle
@@ -335,6 +336,45 @@ def _conditional_paths(lines: list[str]) -> tuple[list[tuple[tuple[str, ...], ..
     return paths, valid and not stack
 
 
+_SPLIT_MACROS = frozenset({
+    "SYNTHESIS", "SYNTH", "SIM", "SIMULATION", "VERILATOR", "ICARUS", "IVERILOG",
+    "VCS", "XCELIUM", "INCA", "NCVERILOG", "MODELSIM", "QUESTA", "SIMULATOR", "RTL_SIM",
+    "FUNC_SIM", "__ICARUS__", "__VERILATOR__",
+})
+
+
+def _split_macros_in_edit(
+    lines: list[str], paths: list[tuple[tuple[str, ...], ...]], start: int, end: int,
+) -> set[str]:
+    """Include tests on changed directives and enclosing arms of changed code."""
+    macros: set[str] = set()
+    for line, scopes in zip(lines[start:end], paths[start:end]):
+        match = _CONDITIONAL_LINE.fullmatch(line)
+        if match and match[2] in _SPLIT_MACROS:
+            macros.add(match[2])
+        for scope in scopes:
+            for condition in scope:
+                name = condition.partition(" ")[2]
+                if name in _SPLIT_MACROS:
+                    macros.add(name)
+    return macros
+
+
+def _split_macros_in_diff(
+    before_lines: list[str],
+    before_paths: list[tuple[tuple[str, ...], ...]],
+    after_lines: list[str],
+    after_paths: list[tuple[tuple[str, ...], ...]],
+    operations: Sequence[tuple[str, int, int, int, int]],
+) -> set[str]:
+    macros: set[str] = set()
+    for tag, i1, i2, j1, j2 in operations:
+        if tag != "equal":
+            macros.update(_split_macros_in_edit(before_lines, before_paths, i1, i2))
+            macros.update(_split_macros_in_edit(after_lines, after_paths, j1, j2))
+    return macros
+
+
 def _quoted_blanks(text: str) -> str:
     return _STRING_LITERAL.sub(lambda m: " " * len(m[0]), text)
 
@@ -429,6 +469,7 @@ def scan_rtl_diff_safety(
     _allow_self_contained: bool = False,
     _after_include_dirs: Sequence[str | Path] | None = None,
     _after_source_root: Path | None = None,
+    _header_split_macros: Sequence[str] = (),
 ) -> list[str]:
     """Inspect full-file RTL changes with stateful token + semantic ``pyslang`` AST guards.
 
@@ -471,6 +512,8 @@ def scan_rtl_diff_safety(
         f"text: removed/weakened assertion or changed its preprocessor guard ({count}x): {' '.join(tokens)[:120]}"
         for (_, tokens), count in (before_assertions - after_assertions).items()
     ]
+    split_macros = _split_macros_in_diff(before_lines, before_paths, after_lines, after_paths, operations)
+    split_macros.update(_header_split_macros)
     ast_before_assert_lines: set[int] = set()
     checked_lines = after_lines
     if has_pyslang():
@@ -482,6 +525,7 @@ def scan_rtl_diff_safety(
             defines=defines,
             _after_include_dirs=_after_include_dirs,
             _after_source_root=_after_source_root,
+            _split_macros=sorted(split_macros),
         )
         violations.extend(ast_violations)
         checked_code, _ = strip_verilog_comments(_mask_ast_approvals(after_source, approvals))
@@ -490,6 +534,8 @@ def scan_rtl_diff_safety(
                            for n in range(start, end) if "#" in checked_lines[n]}
         if parameter_lines:
             checked_lines = _mask_module_parameterizations(checked_lines, parameter_lines)
+    elif split_macros:
+        violations.append("ast: pyslang is required to verify conditional behavioral views")
     safe_assert_lines = _safe_assertion_macro_lines(after_lines)
     # Context offsets were measured on the comment-stripped original. Mask any
     # remaining SVA markers there, then use it only to relax AST-unseen SVA lines.
@@ -738,8 +784,29 @@ def apply_patch(
             )
             all_violations: list[str] = []
             inspected = set(changed_allowed)
+            header_split_macros: set[str] = set()
             if _stage_policy is not None:
                 inspected.update(_translation_units)
+                # A changed include can alter a translation unit with no textual diff of its own.
+                for name in changed_allowed:
+                    if not is_rtl_header(name):
+                        continue
+                    try:
+                        before_header = (original_sources[name].decode("utf-8-sig") if _publish_to is not None else
+                                         (work_path / name).read_text(encoding="utf-8-sig"))
+                        after_header = (stage_work / name).read_text(encoding="utf-8-sig")
+                    except UnicodeError:
+                        return "INVALID_PATCH"
+                    old_lines = strip_verilog_comments(before_header)[0].splitlines()
+                    new_lines = strip_verilog_comments(after_header)[0].splitlines()
+                    old_paths, _ = _conditional_paths(old_lines)
+                    new_paths, _ = _conditional_paths(new_lines)
+                    header_edits = difflib.SequenceMatcher(
+                        None, list(zip(old_lines, old_paths)), list(zip(new_lines, new_paths)),
+                    ).get_opcodes()
+                    header_split_macros.update(
+                        _split_macros_in_diff(old_lines, old_paths, new_lines, new_paths, header_edits),
+                    )
             for name in sorted(inspected):
                 try:
                     before_text = (original_sources[name].decode("utf-8-sig") if _publish_to is not None else
@@ -762,6 +829,7 @@ def apply_patch(
                         _after_include_dirs=(_rebase_include_dirs(_include_dirs, work_resolved, stage_work)
                                              if _stage_policy is not None else None),
                         _after_source_root=stage_work if _stage_policy is not None else None,
+                        _header_split_macros=sorted(header_split_macros) if name in _translation_units else (),
                     )
                 all_violations.extend(f"{name}:{item}" for item in file_violations)
             if all_violations:

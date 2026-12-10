@@ -598,6 +598,57 @@ endmodule
         self.assertEqual(res["status"], "CONFLICT")
         self.assertEqual(res["reason"], "PATCH_RCA_SIGNAL_MISMATCH")
 
+    def test_fix_anchors_only_extend_verified_local_fanin(self) -> None:
+        dut = """module unit(input logic a, b, output logic y, spare);
+            wire seed = a;
+            wire helper = seed;
+            assign y = helper;
+            assign spare = b;
+        endmodule"""
+        extra = "module spare_unit(input logic a, output logic y); assign y = a; endmodule"
+        graph = build_signal_graph([("unit.sv", dut), ("spare.sv", extra)])
+        chain = {
+            "faulty_driver": {"source": "unit.sv", "line_start": 4, "line_end": 4,
+                              "module": "unit", "driven_signal": "y"},
+            "violation": {"module": "unit", "signal": "y", "actual": 0, "expected": 1},
+            "fix_anchor": {"target_signals": ["unit.y", "unit.seed", "unit.spare", "spare_unit.y"]},
+        }
+        self.assertEqual(verify_causal_chain_structure(graph, chain)["status"], "SUPPORTED")
+        valid = verify_patch_signal_alignment(graph, {"unit": {"seed"}}, chain)
+        self.assertEqual((valid["status"], valid["alignment_kind"]), ("CONSISTENT", "direct"))
+        for module, signal in (("unit", "spare"), ("spare_unit", "y")):
+            with self.subTest(module=module, signal=signal):
+                result = verify_patch_signal_alignment(graph, {module: {signal}}, chain)
+                self.assertEqual(result["status"], "CONFLICT")
+                self.assertEqual(result["chain_targets"], ["unit.seed", "unit.y"])
+
+    def test_patch_fanin_keeps_local_and_adjacent_edges_without_module_reentry(self) -> None:
+        rtl = """module leaf(input logic i, output logic o);
+            assign o = i;
+        endmodule
+        module unit(input logic a, output logic y);
+            wire local_path = a;
+            wire outbound = a;
+            wire inbound;
+            leaf u_leaf(.i(outbound), .o(inbound));
+            assign y = local_path | inbound;
+        endmodule"""
+        graph = build_signal_graph([("unit.sv", rtl)])
+        chain = {
+            "faulty_driver": {"source": "unit.sv", "line_start": 9, "line_end": 9,
+                              "module": "unit", "driven_signal": "y"},
+            "violation": {"module": "unit", "signal": "y", "actual": 0, "expected": 1},
+        }
+        self.assertEqual(verify_causal_chain_structure(graph, chain)["status"], "SUPPORTED")
+        for modified in ({"unit": {"local_path"}}, {"leaf": {"o"}}):
+            result = verify_patch_signal_alignment(graph, modified, chain)
+            self.assertEqual(result["alignment_kind"], "upstream_fanin")
+        result = verify_patch_signal_alignment(graph, {"unit": {"outbound"}}, chain)
+        self.assertEqual(result["status"], "CONFLICT")
+        hop = verify_hop(graph, {"from_signal": "unit.outbound", "to_signal": "unit.y",
+                                 "edge_kind": "combinational"})
+        self.assertEqual(hop["status"], "SUPPORTED")
+
     def test_patch_signals_include_assignments_under_changed_if_guard(self) -> None:
         before = """module dut(input logic ready, pending, hold, output logic pop, valid, spare);
 always_comb begin

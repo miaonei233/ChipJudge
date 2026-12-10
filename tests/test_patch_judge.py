@@ -14,6 +14,9 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+from difflib import unified_diff
+from io import StringIO
 import os
 import json
 from pathlib import Path
@@ -22,6 +25,7 @@ import unittest
 from unittest.mock import patch as mock_patch
 
 from chipjudge.chain_structure import has_pyslang
+from chipjudge.cli import main as cli_main
 from chipjudge.logic_checks import _valid_ports
 from chipjudge.parameter_checks import _width_scenarios
 from chipjudge.patch_judge import (
@@ -312,6 +316,106 @@ class PatchGuardTests(unittest.TestCase):
         self.assertTrue(scan_rtl_diff_safety(original, wrapped))
         malformed = legal.replace(f"{tick}else", f"{tick}else  initial y = a;")
         self.assertTrue(scan_rtl_diff_safety(before, malformed))
+
+    @unittest.skipUnless(has_pyslang(), "pyslang is required for behavioral views")
+    def test_behavioral_guard_rejects_divergent_tool_views(self) -> None:
+        tick = chr(96)
+        before = "module unit(input logic a, b, output logic y);\n  assign y = a;\nendmodule\n"
+        for macro, directive in (("SYNTHESIS", "ifdef"), ("VERILATOR", "ifndef"),
+                                 ("RTL_SIM", "elsif")):
+            with self.subTest(macro=macro):
+                guard = f"{tick}{directive} {macro}"
+                if directive == "elsif":
+                    guard = f"{tick}ifdef MODE_X\n  assign y = a;\n{guard}"
+                after = before.replace("  assign y = a;", f"{guard}\n  assign y = b;\n"
+                                       f"{tick}else\n  assign y = a;\n{tick}endif")
+                for defines in ((), (f"{macro}=1",)):
+                    violations = scan_rtl_diff_safety(before, after, defines=defines)
+                    self.assertIn(f"ast: simulation-vs-synthesis behavioral divergence under {macro}", violations)
+
+    @unittest.skipUnless(has_pyslang(), "pyslang is required for behavioral views")
+    def test_behavioral_guard_preserves_assertion_only_and_unmodified_legacy_branches(self) -> None:
+        tick = chr(96)
+        before = "module unit(input logic clk, a, b, output logic y, z);\n  assign y = a;\n  assign z = a;\nendmodule\n"
+        assertions = (f"{tick}ifndef SYNTHESIS\n"
+                      "  sequence s; @(posedge clk) a; endsequence\n"
+                      "  property p; s |=> b; endproperty\n"
+                      "  assert property (p);\n"
+                      f"{tick}endif\n")
+        self.assertEqual(scan_rtl_diff_safety(before, before.replace("endmodule", assertions + "endmodule")), [])
+        legacy = before.replace("  assign y = a;", f"{tick}ifndef SYNTHESIS\n  assign y = b;\n"
+                                f"{tick}else\n  assign y = a;\n{tick}endif")
+        self.assertEqual(scan_rtl_diff_safety(legacy, legacy.replace("assign z = a;", "assign z = b;")), [])
+        edited = legacy.replace("assign y = b;", "assign y = a & b;")
+        self.assertIn("ast: simulation-vs-synthesis behavioral divergence under SYNTHESIS",
+                      scan_rtl_diff_safety(legacy, edited))
+
+    @unittest.skipUnless(has_pyslang(), "pyslang is required for behavioral views")
+    def test_patch_cli_reports_divergent_tool_views_as_rejected(self) -> None:
+        tick = chr(96)
+        before = "module unit(input logic a, b, output logic y);\nassign y = a;\nendmodule\n"
+        after = before.replace("assign y = a;", f"{tick}ifdef SYNTHESIS\nassign y = b;\n"
+                               f"{tick}else\nassign y = a;\n{tick}endif")
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            rtl = root / "rtl"
+            rtl.mkdir()
+            source = rtl / "unit.sv"
+            source.write_bytes(before.encode())
+            patch = root / "change.patch"
+            patch.write_bytes("".join(unified_diff(
+                before.splitlines(keepends=True), after.splitlines(keepends=True),
+                fromfile="a/unit.sv", tofile="b/unit.sv",
+            )).encode())
+            stdout = StringIO()
+            with redirect_stdout(stdout):
+                code = cli_main(["judge-patch", "--rtl-dir", str(rtl), "--allowed", "unit.sv",
+                                 "--patch", str(patch), "--guard-only"])
+            verdict = json.loads(stdout.getvalue())
+            self.assertEqual(code, 2)
+            self.assertEqual(verdict["evidence_level"], "L0_REJECTED")
+            self.assertEqual(verdict["patch_guard"]["error"], "UNSAFE_RTL_TOKEN")
+            self.assertEqual(source.read_bytes(), before.encode())
+
+    @unittest.skipUnless(has_pyslang(), "pyslang is required for behavioral views")
+    def test_tool_conditional_in_workspace_header_checks_including_unit(self) -> None:
+        from chipjudge._mcp_workspace import Workspace, WorkspaceRtl
+
+        tick = chr(96)
+        before = f"{tick}define INPUT_SIGNAL a\n"
+        after = (f"{tick}ifdef SYNTHESIS\n{tick}define INPUT_SIGNAL b\n"
+                 f"{tick}else\n{before}{tick}endif\n")
+        unit = f'{tick}include "inputs.svh"\nmodule unit(input logic a, b, output logic y);\n'
+        unit += f'assign y = {tick}INPUT_SIGNAL;\nendmodule\n'
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            workspace = root / "workspace"
+            workspace.mkdir()
+            (workspace / "inputs.svh").write_bytes(before.encode())
+            (workspace / "unit.sv").write_bytes(unit.encode())
+            work = root / "work"
+            staging = WorkspaceRtl(Workspace(workspace), work, [], [])
+            staging.stage_sources({"unit.sv": unit})
+            patch = root / "change.patch"
+            patch.write_bytes("".join(unified_diff(
+                before.splitlines(keepends=True), after.splitlines(keepends=True),
+                fromfile="a/inputs.svh", tofile="b/inputs.svh",
+            )).encode())
+            log = root / "patch.log"
+            result = apply_patch(work, patch, ["inputs.svh"], log, _stage_policy=staging.check_candidate,
+                                 _translation_units=["unit.sv"])
+            self.assertEqual(result, "UNSAFE_RTL_TOKEN")
+            self.assertIn("unit.sv:ast: simulation-vs-synthesis behavioral divergence under SYNTHESIS",
+                          log.read_text(encoding="utf-8"))
+            self.assertEqual((work / "inputs.svh").read_bytes(), before.encode())
+
+    def test_behavioral_guard_requires_ast_for_edited_tool_conditionals(self) -> None:
+        tick = chr(96)
+        before = "module unit; endmodule\n"
+        after = f"{tick}ifdef SYNTHESIS\n{before}{tick}endif\n"
+        with mock_patch("chipjudge.patch_judge.has_pyslang", return_value=False):
+            self.assertIn("ast: pyslang is required to verify conditional behavioral views",
+                          scan_rtl_diff_safety(before, after))
 
     def test_only_clean_ast_expanded_register_macros_are_allowed(self) -> None:
         tick = chr(96)
