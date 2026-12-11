@@ -4,13 +4,13 @@
 
 它可以作为 HWE-Bench、CirFix 或芯片团队内部回归集之上的确定性阅卷与因果证据链审计层。评测方沿用已有题库，通过可移植的 `task.json` 接入 RTL、波形和回归用例。
 
-[Version 0.4.0](pyproject.toml) · Python 3.10+ · [MIT License](LICENSE)
+[Version 0.4.1](pyproject.toml) · Python 3.10+ · [MIT License](LICENSE)
 
 [English](README.md) | **简体中文**
 
 ---
 
-## v0.4.0
+## v0.4.1
 
 [创建并运行本地任务](#创建并运行本地任务) · [用 VCD 或 FST 接入芯片仓库](#使用-vcd-或-fst-的只读工作区) · [绑定 Verdi FSDB 读取器](#synopsys-verdi-fsdb)
 

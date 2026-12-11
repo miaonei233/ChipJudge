@@ -4,13 +4,13 @@
 
 Use ChipJudge as the grading and causal-evidence audit layer on top of HWE-Bench, CirFix, or your team's internal RTL regression suite. Keep your existing task corpus and point ChipJudge at its RTL, waveforms, and regression fixtures through a portable `task.json`.
 
-[Version 0.4.0](pyproject.toml) · Python 3.10+ · [MIT License](LICENSE)
+[Version 0.4.1](pyproject.toml) · Python 3.10+ · [MIT License](LICENSE)
 
 **English** | [简体中文](README_zh.md)
 
 ---
 
-## v0.4.0
+## v0.4.1
 
 [Start a local task](#start-a-local-task) · [Connect an RTL repository with VCD or FST](#read-only-workspace-with-vcd-or-fst) · [Connect a Verdi FSDB reader](#synopsys-verdi-fsdb)
 

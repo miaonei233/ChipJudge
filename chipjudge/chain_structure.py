@@ -34,6 +34,7 @@ from collections import Counter, defaultdict, deque
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from difflib import SequenceMatcher
 from pathlib import Path, PurePosixPath
 import re
 from typing import Any, Iterable, Sequence
@@ -1315,12 +1316,15 @@ def _find_reachability(
     dst_nodes: Sequence[tuple[str, str]],
     *,
     max_depth: int = 32,
+    max_cross_module: int | None = None,
+    avoid_module_reentry: bool = False,
 ) -> dict[str, Any]:
-    """BFS reachability tracking combinational-only vs sequential-crossed paths."""
+    """Track combinational and sequential paths within optional module boundaries."""
     dst_set = set(dst_nodes)
-    # State: (node, crossed_seq) -> path of (node, edge_kind, cross_module)
-    queue: deque[tuple[tuple[str, str], bool, list[dict[str, Any]]]] = deque()
-    visited: set[tuple[tuple[str, str], bool]] = set()
+    # Preserve different budgets and module histories when they affect future edges.
+    State = tuple[tuple[str, str], bool, int, frozenset[str]]
+    queue: deque[tuple[State, list[dict[str, Any]]]] = deque()
+    visited: set[State] = set()
 
     for node in src_nodes:
         if node in dst_set:
@@ -1329,20 +1333,32 @@ def _find_reachability(
                 "comb_path": [{"module": node[0], "signal": node[1], "edge_kind": "identity", "cross_module": False}],
                 "seq_path": None,
             }
-        state = (node, False)
+        history = frozenset({node[0]}) if avoid_module_reentry else frozenset()
+        state = (node, False, 0, history)
         visited.add(state)
-        queue.append((node, False, [{"module": node[0], "signal": node[1]}]))
+        queue.append((state, [{"module": node[0], "signal": node[1]}]))
 
     comb_path: list[dict[str, Any]] | None = None
     seq_path: list[dict[str, Any]] | None = None
 
     while queue and (comb_path is None or seq_path is None):
-        node, crossed_seq, path = queue.popleft()
+        (node, crossed_seq, crossings, history), path = queue.popleft()
         if len(path) - 1 >= max_depth:
             continue
         for edge in graph.adj.get(node, ()):
+            next_crossings = crossings
+            next_history = history
+            changes_module = node[0] != edge.dst[0]
+            if max_cross_module is not None and (changes_module or edge.cross_module):
+                next_crossings += 1
+                if next_crossings > max_cross_module:
+                    continue
+            if avoid_module_reentry and changes_module:
+                if edge.dst[0] in history:
+                    continue
+                next_history = history | {edge.dst[0]}
             next_seq = crossed_seq or (edge.edge_kind == "sequential")
-            next_state = (edge.dst, next_seq)
+            next_state = (edge.dst, next_seq, next_crossings, next_history)
             if next_state in visited:
                 continue
             visited.add(next_state)
@@ -1361,7 +1377,7 @@ def _find_reachability(
                 elif next_seq and seq_path is None:
                     seq_path = new_path
             else:
-                queue.append((edge.dst, next_seq, new_path))
+                queue.append((next_state, new_path))
 
     return {
         "reachable": comb_path is not None or seq_path is not None,
@@ -1689,13 +1705,10 @@ def verify_patch_signal_alignment(
             "modified_signals": {},
         }
 
-    # Build target nodes: faulty_driver, all hop signals, violation, and optional fix_anchor.
+    # Establish chain targets before considering caller-supplied fix anchors.
     target_nodes: list[tuple[str, str]] = []
     drivers = [causal_chain["faulty_driver"], *causal_chain.get("secondary_drivers", ())]
-    if len(drivers) > 1:
-        driver_nodes = [_driver_nodes(graph, driver, verify_driver_ownership(graph, driver)) for driver in drivers]
-    else:
-        driver_nodes = [graph.resolve_nodes(drivers[0]["driven_signal"], module=drivers[0].get("module"))]
+    driver_nodes = [_driver_nodes(graph, driver, verify_driver_ownership(graph, driver)) for driver in drivers]
     for nodes in driver_nodes:
         target_nodes.extend(nodes)
     if len(drivers) > 1:
@@ -1706,7 +1719,9 @@ def verify_patch_signal_alignment(
                 driver_mods.add(driver["module"])
             local_mods = [node for node in mod_nodes if node[0] in driver_mods]
             if not (set(mod_nodes) & set(nodes)) and not (
-                local_mods and _find_reachability(graph, local_mods, nodes)["reachable"]
+                local_mods and _find_reachability(
+                    graph, local_mods, nodes, max_depth=4, max_cross_module=0, avoid_module_reentry=True,
+                )["reachable"]
             ):
                 unaligned.append(index)
         if unaligned:
@@ -1717,11 +1732,21 @@ def verify_patch_signal_alignment(
         target_nodes.extend(graph.resolve_nodes(hop["to_signal"], module=hop.get("to_module")))
     viol = causal_chain["violation"]
     target_nodes.extend(graph.resolve_nodes(viol["signal"], module=viol.get("module")))
+    chain_set = set(target_nodes)
+    chain_by_module: defaultdict[str, list[tuple[str, str]]] = defaultdict(list)
+    for node in target_nodes:
+        chain_by_module[node[0]].append(node)
+
+    target_set = chain_set.copy()
     fix_anchor = causal_chain.get("fix_anchor") or {}
     for sig in fix_anchor.get("target_signals", []):
-        target_nodes.extend(graph.resolve_nodes(sig))
+        for node in graph.resolve_nodes(sig):
+            local_targets = chain_by_module.get(node[0])
+            if node in chain_set or (local_targets and _find_reachability(
+                graph, [node], local_targets, max_depth=2, max_cross_module=0, avoid_module_reentry=True,
+            )["reachable"]):
+                target_set.add(node)
 
-    target_set = set(target_nodes)
     direct_hits = [node for node in mod_nodes if node in target_set]
     if direct_hits:
         return {
@@ -1732,7 +1757,9 @@ def verify_patch_signal_alignment(
         }
 
     # Also accept modifying a genuine upstream signal in the fanin cone of faulty_driver/violation.
-    reach = _find_reachability(graph, mod_nodes, list(target_set))
+    reach = _find_reachability(
+        graph, mod_nodes, target_nodes, max_depth=4, max_cross_module=1, avoid_module_reentry=True,
+    )
     if reach["reachable"]:
         witness = reach["comb_path"] or reach["seq_path"]
         return {
@@ -1990,6 +2017,47 @@ def _is_module_instantiation(source: str) -> bool:
             and not any(diag.isError() for diag in tree.diagnostics))
 
 
+def _behavioral_tokens(
+    source: str, filename: str, include_dirs: Sequence[str | Path], defines: Sequence[str],
+) -> tuple[str, ...] | None:
+    tree, _ = _parse_syntax_tree(source, name=filename, include_dirs=include_dirs, defines=defines)
+    if any(diag.isError() for diag in tree.diagnostics):
+        return None
+    excluded = {
+        SyntaxKind.AttributeInstance, SyntaxKind.PropertyDeclaration, SyntaxKind.SequenceDeclaration,
+        SyntaxKind.ConcurrentAssertionMember, SyntaxKind.ImmediateAssertionMember,
+        SyntaxKind.AssertPropertyStatement, SyntaxKind.ImmediateAssertStatement,
+        SyntaxKind.AssumePropertyStatement, SyntaxKind.ImmediateAssumeStatement,
+        SyntaxKind.CoverPropertyStatement, SyntaxKind.CoverSequenceStatement, SyntaxKind.ImmediateCoverStatement,
+    }
+
+    def tokens(node: Any) -> Iterable[str]:
+        if node.kind in excluded:
+            return
+        text = getattr(node, "rawText", None)
+        if isinstance(text, str):
+            if text:
+                yield text
+            return
+        for child in _children(node):
+            yield from tokens(child)
+
+    return tuple(tokens(tree.root))
+
+
+def _behavioral_delta(
+    without_macro: tuple[str, ...], with_macro: tuple[str, ...],
+) -> Counter[tuple[tuple[str, ...], tuple[str, ...]]]:
+    """Compare differences between views while ignoring shared edits and trivia."""
+    if without_macro == with_macro:
+        return Counter()
+    return Counter(
+        (without_macro[i:j], with_macro[k:l])
+        for tag, i, j, k, l in SequenceMatcher(None, without_macro, with_macro, autojunk=False).get_opcodes()
+        if tag != "equal"
+    )
+
+
 def _analyze_rtl_ast_safety_detail(
     before_source: str,
     after_source: str,
@@ -1999,6 +2067,7 @@ def _analyze_rtl_ast_safety_detail(
     defines: Sequence[str] = (),
     _after_include_dirs: Sequence[str | Path] | None = None,
     _after_source_root: Path | None = None,
+    _split_macros: Sequence[str] = (),
 ) -> tuple[list[str], set[int], set[int], set[tuple[int, int, str]]]:
     """Compare AST safety profiles and return exact token spans approved for text checks."""
     if not _HAS_PYSLANG:
@@ -2024,6 +2093,27 @@ def _analyze_rtl_ast_safety_detail(
     added_sim = after["sim_constructs"] - before["sim_constructs"]
     for item, count in sorted(added_sim.items()):
         violations.append(f"ast: forbidden simulation construct ({count}x): {item}")
+
+    after_dirs = include_dirs if _after_include_dirs is None else _after_include_dirs
+    for macro in _split_macros:
+        off = [define for define in defines if define.partition("=")[0] != macro]
+        on = [*off, next((define for define in defines if define.partition("=")[0] == macro), macro)]
+        with _staged_source_root(_after_source_root) if _after_source_root is not None else nullcontext():
+            after_off = _behavioral_tokens(after_source, filename, after_dirs, off)
+            after_on = _behavioral_tokens(after_source, filename, after_dirs, on)
+        if after_off is None or after_on is None:
+            violations.append(f"ast: cannot verify both behavioral views under {macro}")
+            continue
+        if after_off == after_on:
+            continue
+        before_off = _behavioral_tokens(before_source, filename, include_dirs, off)
+        before_on = _behavioral_tokens(before_source, filename, include_dirs, on)
+        baseline = (
+            _behavioral_delta(before_off, before_on)
+            if before_off is not None and before_on is not None else Counter()
+        )
+        if _behavioral_delta(after_off, after_on) - baseline:
+            violations.append(f"ast: simulation-vs-synthesis behavioral divergence under {macro}")
 
     return violations, after["safe_assertion_lines"], before["parsed_assertion_lines"], after["approved_spans"]
 

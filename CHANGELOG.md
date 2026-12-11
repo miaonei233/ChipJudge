@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1 (2026-12-11)
+
+### Adversarial Anti-Cheat & Alignment Hardening
+- Constrain `fix_anchor.target_signals` in `verify_patch_signal_alignment()` so caller-supplied anchors are accepted only when they belong to the verified causal chain or reach it within two intra-module hops, preventing unrelated-module allowlist hijacking.
+- Detect newly introduced simulation-vs-synthesis behavioral divergence under tool conditional macros (`SYNTHESIS`, `VERILATOR`, `ICARUS`, `VCS`, `XCELIUM`, `RTL_SIM`, etc.)—including divergence introduced through patched workspace headers—by comparing non-assertion AST views with and without each macro while preserving assertion-only guards and unmodified legacy branches.
+- Bound `upstream_fanin` patch alignment to at most 4 hops, at most 1 cross-module transition, and no module re-entry (and intra-module 4-hop alignment for multi-driver roots), eliminating SoC crossbar/bus loopback SCC false positives while keeping normal hop verification and local/adjacent upstream fixes intact.
+
 ## 0.4.0 (2026-12-09)
 
 ### Structural AST Engine & Large-SoC Scalability
