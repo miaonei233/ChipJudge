@@ -9,6 +9,7 @@ from ._json_input import loads
 from .audit_log import record
 from .checks import Result, Status, check_hashes, check_patch, check_samples
 from .coverage import check_coverage
+from .review import Review, review_report
 
 
 class _Parser(argparse.ArgumentParser):
@@ -35,7 +36,11 @@ def _arguments(argv):
     coverage.add_argument("--hits", type=Path)
     for cmd in (wave, files, coverage):
         cmd.add_argument("--patch", type=Path, help="Associate this patch digest with the audit record")
-    for cmd in (patch, wave, files, coverage):
+    review = commands.add_parser("review", allow_abbrev=False,
+                                 help="Score a structured handoff and optionally verify waveform claims")
+    review.add_argument("--report", required=True, type=Path, help="Agent JSON file or - for UTF-8 stdin")
+    review.add_argument("--waveform", type=Path, help="Check evidence.samples against this VCD or FST")
+    for cmd in (patch, wave, files, coverage, review):
         cmd.add_argument("--json", action="store_true", help="Print the verdict with its scope and limits")
     return parser.parse_args(argv)
 
@@ -45,6 +50,10 @@ def _read(path):
 
 
 def _execute(args, data):
+    if args.action == "review":
+        report = (loads(sys.stdin.buffer.read().decode("utf-8-sig"))
+                  if args.report == Path("-") else _read(args.report))
+        return review_report(report, waveform=args.waveform)
     if args.action == "judge-patch":
         return check_patch(args.rtl_dir, data, args.allowed)
     if args.action == "check-samples":
@@ -57,6 +66,17 @@ def _execute(args, data):
     return check_hashes(args.root, _read(args.manifest))
 
 
+def _print_review(result):
+    fact = result.facts
+    if fact is None:
+        print("波形未核验")
+    else:
+        print(f"波形采样 {fact.status.value} {fact.reason}".rstrip())
+    print(f"结构 {result.structure.score}/4")
+    if result.structure.hint:
+        print(result.structure.hint)
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     structured = "--json" in argv
@@ -66,7 +86,7 @@ def main(argv=None):
         args = _arguments(argv)
         command = args.action
         structured = args.json
-        if args.patch:
+        if getattr(args, "patch", None):
             data = args.patch.read_bytes()
             digest = sha256(data).hexdigest()
         result = _execute(args, data)
@@ -76,7 +96,10 @@ def main(argv=None):
         command, help_only = "help", True
         result = Result(Status.ABSTAIN, "No check requested")
     except (OSError, ValueError, RuntimeError, ArithmeticError) as exc:
-        result = Result(Status.ABSTAIN, str(exc))
+        if command == "review":
+            result = Result(Status.ABSTAIN, f"未评分 - {exc}", "agent_review")
+        else:
+            result = Result(Status.ABSTAIN, str(exc))
     try:
         record(command, digest, result)
     except (OSError, ValueError, RuntimeError) as exc:
@@ -86,8 +109,14 @@ def main(argv=None):
         return 0
     if structured:
         print(json.dumps(result.as_dict(), separators=(",", ":")))
+    elif isinstance(result, Review):
+        _print_review(result)
     elif result.status == Status.PASS:
         print("OK")
     else:
         print(result.status.value, result.reason)
+    if isinstance(result, Review):
+        if result.facts is None:
+            return 0  # Only the requested structure check ran. No factual verdict.
+        result = result.facts
     return {Status.PASS: 0, Status.FAIL: 2, Status.ABSTAIN: 3}[result.status]
