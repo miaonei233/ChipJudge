@@ -1,6 +1,38 @@
-# ChipJudge v0.8 开发版 · Agent 交付自查
+# ChipJudge v0.8.1 开发版 · Agent 交付自查
 
 适用于芯片查因与修复建议。工程师照常提问，Agent 在自然语言答复之外提供一份简短的 UTF-8 JSON。没有结构化内容时提示未评分。工具不猜自由文本的含义，不评价文笔，也不按模型身份加减分。
+
+## v0.8.1 · 审核方指定验收要求
+
+在源码根目录运行，无需外部依赖。
+
+```sh
+python -m chipjudge review --report examples/pulse-report.json --waveform examples/pulse.vcd --requirements examples/pulse-requirements.json
+```
+
+报告提供 100、110、130 ns 三个正确读数。审核方要求 120 到 130 ns 的脉冲为高，工具直接在波形查到 120 ns 为低。因此采样和结论都 PASS，指定验收 FAIL，退出 2。去掉 --requirements 再跑会退出 0，只核对提交的内容。
+
+审核方或外层 CI 要固定调用参数并保管要求文件和作业记录。使用 --json 时必须检查 acceptance.status 为 PASS。未提供 --requirements 时没有 acceptance，旧的评分和检查方式不变。缺依据或目标不符时 ABSTAIN，退出 3。明确反例退出 2。工具不认证外部记录来源，不执行仿真，不解析自然语言。
+
+| 要求文件字段 | 含义 |
+|---|---|
+| kind、subject | 必填，要求报告提出同类、同对象的明确结论。只交假设或建议不能验收修复。 |
+| samples | 沿用 check-samples。observation 和 no_transition 的结论须引用列表中的一个采样点或窗口。所有指定项都要成立，报告漏列的项照样检查。时间窗含左端、不含右端。 |
+| coverage | 可选，内嵌 check-coverage 信号映射及必测场景，检查整份波形。若配置 coverage.checkers，需从作业记录的 hits 读取命中次数。 |
+| run_id | repair、regression_passed、root_cause 必填，与报告 verification.run_id 及独立 --basis 作业记录一致。 |
+| checkers | 可选，作业必查项名称列表。逐项核对 --basis 的 checker_results。FAIL 退回，缺项、跳过或仅提供命中数时无法确认。 |
+
+period_violation 沿用独立 --basis 周期规格和窗口，确认超差对应结论依据 PASS。配置 samples 时填你要求成立的行为，避免同时要求同一周期达标又超差。
+
+例如审核一份修复时，可用以下要求。
+
+```json
+{"kind":"repair","subject":"pulse-enable","run_id":"demo-42","checkers":["pulse_width"]}
+```
+
+传入 --report、--requirements、--patch 和 --basis。修复和回归验收均要求补丁原始字节的 SHA-256 与作业记录 patch_sha256 一致。根因对照不强制有补丁。作业若附波形或声明 waveform_sha256，须同时提供相符的波形和摘要。作业关联失败直接返回 ABSTAIN，不拿其他作业的结果判断本次修改。此例还要在作业记录提供 checker_results 对象，如 `{"pulse_width":"PASS"}`，以及下表的修后检查字段。摘要只绑定该份补丁，不能替代验证基线 RTL、编译参数和整个工程版本。
+
+Python 调用使用 `review_report(report, requirements=rules, basis=record, patch=patch_bytes, waveform=path)`。审核方传字典，补丁传 bytes。按需省略可选参数。返回值的 acceptance 仅覆盖指定目标和本次检查范围。CLI 同步记录验收判决和补丁摘要。
 
 ## 直接试用
 
@@ -60,6 +92,10 @@ python -m chipjudge review --report examples/repair.json --basis examples/repair
 
 
 ## English quick reference
+
+In the v0.8.1 checkout the reviewer can supply --requirements. Pin this file and the command outside the submitting agent. Require acceptance.status to equal PASS. Without this option there is no acceptance decision. The pulse example above exits 2 because the waveform violates a required window omitted from the report.
+
+Require kind and subject. The optional samples and coverage use the existing formats. Point and no-transition claims must reference a required sample. For job claims, match run_id across the requirements, report and independent --basis. For repair or regression, supply --patch matching patch_sha256. If the job includes a waveform, match waveform_sha256 too. An optional checkers list requires PASS entries in checker_results. Counts only demonstrate hits. The reviewer is responsible for record authenticity.
 
 Keep the normal answer for the engineer. Pass a small JSON object to `review --report file.json` or UTF-8 stdin via `--report -`. Only the four sections below and the optional `agent` label are accepted at the top level. Each section can earn one point. Free text alone is unscored.
 

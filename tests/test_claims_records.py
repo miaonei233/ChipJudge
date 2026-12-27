@@ -140,3 +140,20 @@ $enddefinitions $end
             obj = json.loads(p.stdout)
             self.assertEqual(obj["support"]["status"], verdict)
             self.assertEqual(obj["support"], json.loads(log.read_bytes().splitlines()[-1])["support"])
+
+    def test_one_reader_for_agent_and_reviewer(self):
+        from unittest.mock import patch
+        from chipjudge.checks import open_waveform
+        goal = dict(kind="period_violation", subject="t.clk")
+        with patch("chipjudge.checks.open_waveform", wraps=open_waveform) as reader:
+            result = review_report(self.row, waveform=self.wave, basis=self.spec, requirements=goal)
+            self.assertEqual(result.decision.status, "PASS")
+            self.assertEqual(reader.call_count, 1)
+            self.assertEqual(len(result.observations), 1)
+            self.assertNotIn("period_check", result.observations[0])
+
+    def test_bad_period_spec_does_not_change_facts(self):
+        for bad in (0, True, "10", None):
+            result = review_report(self.row, waveform=self.wave, basis=dict(self.spec, period_ns=bad))
+            self.assertEqual(result.facts.status, "PASS")
+            self.assertEqual(result.support.status, "ABSTAIN")

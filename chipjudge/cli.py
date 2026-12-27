@@ -41,6 +41,8 @@ def _arguments(argv):
     review.add_argument("--report", required=True, type=Path, help="Agent JSON file or - for UTF-8 stdin")
     review.add_argument("--waveform", type=Path, help="Check evidence.samples against this VCD or FST")
     review.add_argument("--basis", type=Path, help="Independent reviewer specification or run record")
+    review.add_argument("--patch", type=Path, help="Current patch to match against the job record")
+    review.add_argument("--requirements", type=Path, help="Required checks chosen by the reviewer")
     for cmd in (patch, wave, files, coverage, review):
         cmd.add_argument("--json", action="store_true", help="Print the verdict with its scope and limits")
     return parser.parse_args(argv)
@@ -65,7 +67,13 @@ def _execute(args, data):
                 basis = {}
             if not isinstance(basis, dict):
                 basis = {}
-        return review_report(report, waveform=args.waveform, basis=basis)
+        requirements = None
+        if args.requirements is not None:
+            requirements = _read(args.requirements)
+            if not isinstance(requirements, dict):
+                raise ValueError("Expected reviewer requirements object")
+        return review_report(report, waveform=args.waveform, basis=basis,
+                             requirements=requirements, patch=data)
     if args.action == "judge-patch":
         return check_patch(args.rtl_dir, data, args.allowed)
     if args.action == "check-samples":
@@ -79,12 +87,17 @@ def _execute(args, data):
 
 
 def _print_review(result):
+    if result.acceptance is not None:
+        print(f"指定验收 {result.acceptance.status.value} {result.acceptance.reason}")
     fact = result.facts
     support = result.support
     if support is not None and (fact is None or fact.status != Status.FAIL):
         print(f"结论依据 {support.status.value} {support.reason}")
     if fact is None:
-        print("仅检查结构，波形未核验" if support is None else "波形未核验")
+        if result.acceptance is not None:
+            print("报告无单独采样核验")
+        else:
+            print("仅检查结构，波形未核验" if support is None else "波形未核验")
     elif fact.status == Status.PASS:
         print(f"波形采样 PASS（共核对 {result.matched_checks} 项）")
     else:

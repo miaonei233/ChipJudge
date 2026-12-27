@@ -78,6 +78,14 @@ Run from this branch. The published v0.7.0 lacks this check. The sample matches 
 python -m chipjudge review --report examples/point-conflict.json --waveform tests/fixtures/counter.fst
 ```
 
+### v0.8.1 · Check an omitted pulse
+
+This command finds the missing pulse at 120 ns and exits 2. The reviewer controls the requirements. Require `acceptance.status` to equal PASS. [Requirements and job records](AGENT_REVIEW.md#english-quick-reference)
+
+```sh
+python -m chipjudge review --report examples/pulse-report.json --waveform examples/pulse.vcd --requirements examples/pulse-requirements.json
+```
+
 ### Python API
 
 The VCD below has rising edges at 3, 13, and 23 ns. The second high pulse lasts 3 ns (13–16 ns) instead of 4 ns. Save as `demo.py` and run `python demo.py`.
@@ -147,7 +155,7 @@ Output (exit code `2`):
 
 | CLI Command | Python API |
 |---|---|
-| `chipjudge review --report report.json [--waveform run.vcd] [--basis record.json]` | `score_report(report)`, `review_report(report, waveform=None, basis=None)` |
+| `chipjudge review --report report.json [--waveform run.vcd] [--basis record.json] [--requirements rules.json] [--patch fix.patch]` | `score_report(report)`, `review_report(report, *, waveform=None, basis=None, requirements=None, patch=None)` |
 | `chipjudge judge-patch --rtl-dir rtl --patch fix.patch --allowed dut.sv` | `check_patch(root, patch, allowed)` |
 | `chipjudge check-samples --waveform run.vcd --samples samples.json` | `check_samples(waveform, samples)` |
 | `chipjudge check-coverage --waveform run.fst --config interface.json` | `check_coverage(waveform, config, hits=None)` |

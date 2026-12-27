@@ -1,0 +1,18 @@
+{
+  "kind": "observation",
+  "subject": "tb.pulse",
+  "samples": [
+    {
+      "signal": "tb.pulse",
+      "time_ns": 100,
+      "phase": "post-edge",
+      "value": "1"
+    },
+    {
+      "signal": "tb.pulse",
+      "start_ns": 120,
+      "end_ns": 130,
+      "value": "1"
+    }
+  ]
+}

@@ -1,10 +1,8 @@
 """Check explicit claims. Free text has no authority over the result."""
 import re
-from decimal import Decimal, InvalidOperation
-
 from pathlib import Path
 
-from .checks import Result, Status, check_hashes, check_samples
+from .checks import Result, Status, check_hashes, _validate_sample
 from .waveform import _checked_path
 
 
@@ -29,7 +27,28 @@ EXTERNAL = ("period_violation", "root_cause", "repair", "regression_passed")
 KINDS = ("observation", "hypothesis", "proposal", "no_transition", *EXTERNAL)
 
 
-def _window(claim, records, basis, waveform):
+def period_probe(claim, valid, basis):
+    """Attach the reviewer's metric to its referenced window before opening the file."""
+    if (claim.get("kind") != "period_violation" or not isinstance(basis, dict)
+            or basis.get("kind") != "period_violation" or type(claim.get("sample_index")) is not int):
+        return None
+    for pos, (index, item) in enumerate(valid):
+        if index != claim["sample_index"] or "start_ns" not in item:
+            continue
+        if item["signal"] != claim.get("subject") or item["signal"] != basis.get("subject"):
+            return None
+        try:
+            spec = {k: basis[k] for k in ("period_ns", "tolerance_ns", "start_ns", "end_ns")}
+            _validate_sample(dict(spec, signal=item["signal"]), index)
+        except (KeyError, ValueError, ArithmeticError):
+            return None
+        if any(item[k] != spec[k] for k in ("start_ns", "end_ns")):
+            return None
+        return pos, str(spec["period_ns"]), str(spec["tolerance_ns"])
+    return None
+
+
+def _window(claim, records):
     index = claim.get("sample_index")
     row = next((r for r in records if r["index"] == index), None) if type(index) is int else None
     if not row or "window" not in row or row["signal"] != claim["subject"]:
@@ -39,21 +58,14 @@ def _window(claim, records, basis, waveform):
         if window.get("transition") != "none":
             return Status.ABSTAIN, "需要 transition=none 的窗口检查。"
         return Status(row["status"]), row["reason"] or "仅确认指定窗口无已知跳变。"
-    # Check the reviewer's period, never the agent's measured value as a spec.
-    if any(k not in basis for k in ("period_ns", "tolerance_ns", "start_ns", "end_ns")):
-        return Status.ABSTAIN, "请提供独立的周期、容差和检查窗口。"
-    sample = {k: basis[k] for k in ("period_ns", "tolerance_ns", "start_ns", "end_ns")}
-    sample["signal"] = claim["subject"]
-    try:
-        if any(Decimal(window[k]) != Decimal(str(sample[k])) for k in ("start_ns", "end_ns")):
-            return Status.ABSTAIN, "采样窗口与审核方要求不同。"
-    except InvalidOperation:
-        return Status.ABSTAIN, "审核窗口无效。"
-    check = check_samples(waveform, [sample])
-    if check.status == Status.ABSTAIN:
-        return check.status, check.reason
-    if check.status == Status.FAIL:
-        return Status.PASS, "确认存在超差周期。" + check.reason
+    check = row.pop("period_check", None)
+    if check is None:
+        return Status.ABSTAIN, "需要同一窗口的有效周期规格和容差。"
+    status, reason = check
+    if status == Status.ABSTAIN:
+        return Status.ABSTAIN, reason
+    if status == Status.FAIL:
+        return Status.PASS, "确认存在超差周期。" + reason
     return Status.FAIL, "窗口内完整周期均在规定容差内，不能声称周期超差。"
 
 
@@ -71,22 +83,30 @@ def _regression(basis):
     return Status.PASS, f"仅确认指定清单的 {total} 项全部通过。"
 
 
-def _run(kind, verification, basis, waveform):
+def waveform_binding(basis, waveform):
+    if waveform is not None:
+        try:
+            path = _checked_path(Path(waveform))
+        except (OSError, ValueError, TypeError) as exc:
+            return str(exc)
+        if path.is_symlink():
+            return "请提供本次作业的原始波形。"
+        checked = check_hashes(path.parent, {path.name: basis.get("waveform_sha256")})
+        if checked.status != Status.PASS:
+            return "缺少匹配的波形摘要，无法关联本次作业。"
+    return None
+
+
+def _run(kind, verification, basis, waveform, bound_job):
     if not isinstance(verification, dict) or verification.get("state") != "run":
         return Status.ABSTAIN, "未复跑或未声明执行状态，只能作为待验证建议。"
     run = basis.get("run_id")
     if not isinstance(run, str) or not run.strip() or run != verification.get("run_id"):
         return Status.ABSTAIN, "需要与报告 run_id 一致的独立作业记录。"
-    if waveform is not None:
-        try:
-            path = _checked_path(Path(waveform))
-        except (OSError, ValueError) as exc:
-            return Status.ABSTAIN, str(exc)
-        if path.is_symlink():
-            return Status.ABSTAIN, "请提供本次作业的原始波形。"
-        checked = check_hashes(path.parent, {path.name: basis.get("waveform_sha256")})
-        if checked.status != Status.PASS:
-            return Status.ABSTAIN, "缺少匹配的波形摘要，无法关联本次作业。"
+    if not bound_job:
+        error = waveform_binding(basis, waveform)
+        if error:
+            return Status.ABSTAIN, error
     if kind == "regression_passed":
         return _regression(basis)
     if kind == "root_cause":
@@ -109,7 +129,7 @@ def _run(kind, verification, basis, waveform):
     return Status.PASS, "仅确认本次作业记录中的故障消除和正常功能检查。"
 
 
-def check_conclusion(report, records, basis, waveform):
+def check_conclusion(report, records, basis, waveform, *, bound_job=False):
     claim = report.get("conclusion")
     claim = claim if isinstance(claim, dict) else {}
     kind = claim.get("kind")
@@ -133,8 +153,8 @@ def check_conclusion(report, records, basis, waveform):
     if kind == "observation":
         return Result(*_point(claim, records), scope="point_claim")
     if kind in ("no_transition", "period_violation") and "value" not in claim:
-        return Result(*_window(claim, records, basis, waveform), scope=kind)
+        return Result(*_window(claim, records), scope=kind)
     if kind in EXTERNAL and not bound and kind != "period_violation":
-        status, reason = _run(kind, report.get("verification"), basis, waveform)
+        status, reason = _run(kind, report.get("verification"), basis, waveform, bound_job)
         return Result(status, reason, kind + "_record")
     return Result(Status.ABSTAIN, "结论类型与采样引用不匹配。", "claim")

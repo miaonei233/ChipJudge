@@ -225,7 +225,7 @@ def check_samples(waveform, samples) -> Result:
     return replace(_check_samples(waveform, samples, isolate=True), scope="waveform_observations")
 
 
-def _check_samples(waveform, samples, *, isolate, observations=None) -> Result:
+def _check_samples(waveform, samples, *, isolate, observations=None, period_probe=None) -> Result:
     try:
         if not isinstance(samples, list) or not samples:
             raise ValueError("Expected a nonempty sample list")
@@ -233,7 +233,7 @@ def _check_samples(waveform, samples, *, isolate, observations=None) -> Result:
             _validate_sample(item, i)
         if isolate and Path(waveform).suffix.lower() == ".fst":
             from ._fst_worker import run_fst
-            return run_fst(waveform, samples=samples, observations=observations)
+            return run_fst(waveform, samples=samples, observations=observations, period_probe=period_probe)
         missing = ""
         with open_waveform(waveform, vcd_signals=(item["signal"] for item in samples)) as wave:
             bounds = wave.time_bounds_ns()
@@ -251,6 +251,13 @@ def _check_samples(waveform, samples, *, isolate, observations=None) -> Result:
                         record = {k: str(v) for k, v in item.items() if k != "signal"}
                         observations.append({"index": index, "signal": signal, "window": record,
                                              "status": result.status.value, "reason": result.reason})
+                        # The reviewer may be checking that a violation actually exists.
+                        # Keep that result independent of the submitted sample verdict.
+                        if period_probe is not None and index == period_probe[0]:
+                            spec = {key: item[key] for key in ("signal", "start_ns", "end_ns")}
+                            spec.update(period_ns=Decimal(period_probe[1]), tolerance_ns=Decimal(period_probe[2]))
+                            check = _window(wave, matches[0], spec)
+                            observations[-1]["period_check"] = [check.status.value, check.reason]
                     if result.status == Status.FAIL:
                         return result
                     missing = result.reason or missing

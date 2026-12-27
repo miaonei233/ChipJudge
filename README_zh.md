@@ -78,6 +78,14 @@ python -m chipjudge review --report examples/agent-report.json --waveform tests/
 python -m chipjudge review --report examples/point-conflict.json --waveform tests/fixtures/counter.fst
 ```
 
+### v0.8.1 · 漏报的脉冲也要查
+
+下面的命令会查到报告遗漏的 120 ns 脉冲，退出 2。审核方固定要求文件，自动验收时确认 `acceptance.status` 为 PASS。[验收与作业关联](AGENT_REVIEW.md)
+
+```sh
+python -m chipjudge review --report examples/pulse-report.json --waveform examples/pulse.vcd --requirements examples/pulse-requirements.json
+```
+
 ### Python API
 
 下面的 VCD 上升沿分别在 3、13、23 ns，第二个高脉冲持续 3 ns（13–16 ns），规格要求 4 ns。保存为 `demo.py` 并运行 `python demo.py`。
@@ -147,7 +155,7 @@ chipjudge check-samples --waveform clock.vcd --samples samples.json --json
 
 | CLI 命令 | Python API |
 |---|---|
-| `chipjudge review --report report.json [--waveform run.vcd] [--basis record.json]` | `score_report(report)`, `review_report(report, waveform=None, basis=None)` |
+| `chipjudge review --report report.json [--waveform run.vcd] [--basis record.json] [--requirements rules.json] [--patch fix.patch]` | `score_report(report)`, `review_report(report, *, waveform=None, basis=None, requirements=None, patch=None)` |
 | `chipjudge judge-patch --rtl-dir rtl --patch fix.patch --allowed dut.sv` | `check_patch(root, patch, allowed)` |
 | `chipjudge check-samples --waveform run.vcd --samples samples.json` | `check_samples(waveform, samples)` |
 | `chipjudge check-coverage --waveform run.fst --config interface.json` | `check_coverage(waveform, config, hits=None)` |

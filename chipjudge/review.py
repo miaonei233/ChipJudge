@@ -2,7 +2,8 @@
 from dataclasses import dataclass, replace
 
 from .checks import Result, Status, _validate_sample, _check_samples
-from .claims import KINDS, check_conclusion
+from .claims import KINDS, check_conclusion, period_probe
+from .requirements import binding, evaluate
 
 
 _HINTS = {
@@ -86,10 +87,13 @@ class Review:
     matched_checks: int | None = None
     observations: tuple[dict, ...] = ()
     support: Result | None = None
+    acceptance: Result | None = None
 
     @property
     def decision(self):
         """Return only a requested check, never a verdict on the prose."""
+        if self.acceptance is not None:
+            return self.acceptance
         if self.facts is not None and self.facts.status == Status.FAIL:
             return self.facts
         if self.support is not None and self.support.status != Status.PASS:
@@ -98,6 +102,7 @@ class Review:
 
     def as_dict(self):
         return {"scope": "agent_review", "structure": self.structure.as_dict(),
+                **({"acceptance": self.acceptance.as_dict()} if self.acceptance else {}),
                 "matched_checks": self.matched_checks,
                 "observations": list(self.observations),
                 "support": self.support.as_dict() if self.support is not None else None,
@@ -105,17 +110,25 @@ class Review:
                 "not_verified": ["prose", "source_identity", "root_cause", "repair_correctness"]}
 
 
-def review_report(report, *, waveform=None, basis=None):
+def review_report(report, *, waveform=None, basis=None, requirements=None, patch=None):
     """Only a caller-supplied waveform authorizes checking the reported samples."""
     structure = score_report(report)
+    if patch is not None and requirements is None:
+        raise ValueError("Patch binding requires reviewer requirements")
+    if requirements is not None:
+        error = binding(requirements, report, basis, patch, waveform)
+        if error is not None:
+            return Review(structure, None, acceptance=error)
     facts = None
     matched = None
     records = []
-    if waveform is not None:
+    if waveform is not None and (requirements is None or "samples" in _section(report, "evidence")):
         samples = _section(report, "evidence").get("samples")
         valid = list(_valid_samples(samples))
         # Preserve original sample indices when invalid siblings are skipped.
-        facts = _check_samples(waveform, [item for _, item in valid], isolate=True, observations=records)
+        probe = period_probe(_section(report, "conclusion"), valid, basis)
+        facts = _check_samples(waveform, [item for _, item in valid], isolate=True,
+                               observations=records, period_probe=probe)
         facts = replace(facts, scope="waveform_observations")
         for row in records:
             row["index"] = valid[row["index"]][0]
@@ -124,5 +137,8 @@ def review_report(report, *, waveform=None, basis=None):
         # The checker can stop at the first mismatch. Only PASS confirms the full list.
         if facts.status == Status.PASS:
             matched = len(valid)
-    support = check_conclusion(report, records, basis, waveform)
-    return Review(structure, facts, matched, tuple(records), support)
+    acceptance = None
+    support = check_conclusion(report, records, basis, waveform, bound_job=requirements is not None)
+    if requirements is not None:
+        acceptance = evaluate(requirements, report, waveform, basis, facts, support)
+    return Review(structure, facts, matched, tuple(records), support, acceptance)

@@ -1,0 +1,16 @@
+$timescale 1 ns $end
+$scope module tb $end
+$var wire 1 ! pulse $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+#100
+1!
+#110
+0!
+#120
+0!
+#130
+0!
+#140
