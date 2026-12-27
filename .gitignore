@@ -9,8 +9,9 @@ build/
 .mypy_cache/
 .ruff_cache/
 .venv/
+.chipjudge-venv/
+.chipjudge/
 venv/
-*.vvp
 *.vcd
 *.fst
 !tests/fixtures/*.fst
@@ -20,8 +21,6 @@ trace.csv
 observed.csv
 core.dmp
 dump.bin
-/demo-reports/
-/chipjudge-demo-reports/
 .coverage*
 .DS_Store
 Thumbs.db

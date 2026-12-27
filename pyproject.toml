@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chipjudge"
-version = "0.4.1"
-description = "Fail-closed evidence verification, Bradley-Terry conservative ranking, and anti-cheat RTL patch judging for chip debugging agents."
+version = "0.6.0"
+description = "Offline RTL patch, waveform timing, interface coverage and file checks."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -19,7 +19,6 @@ keywords = [
     "systemverilog",
     "eda",
     "llm-evaluation",
-    "bradley-terry",
     "hardware-verification",
     "patch-judge",
 ]
@@ -54,7 +53,6 @@ dev = [
 
 [project.scripts]
 chipjudge = "chipjudge.cli:main"
-chipjudge-mcp = "chipjudge.mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["chipjudge*"]
