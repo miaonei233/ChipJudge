@@ -1,0 +1,28 @@
+{
+  "conclusion": {
+    "kind": "observation",
+    "subject": "tb_counter.u_dut.cnt",
+    "claim": "20 ns 沿后计数为 2。",
+    "sample_index": 0,
+    "value": "00000010"
+  },
+  "evidence": {
+    "source": "tests/fixtures/counter.fst",
+    "samples": [
+      {
+        "signal": "tb_counter.u_dut.cnt",
+        "time_ns": 20,
+        "phase": "post-edge",
+        "value": "00000001"
+      }
+    ]
+  },
+  "verification": {
+    "state": "not_run",
+    "detail": "只有现成波形，未重新运行仿真。"
+  },
+  "follow_up": {
+    "action": "复核 20 ns 沿后的计数值。",
+    "criterion": "若实测不是 2，退回该读数。"
+  }
+}

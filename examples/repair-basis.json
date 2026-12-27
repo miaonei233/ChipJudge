@@ -1,0 +1,8 @@
+{
+  "kind": "repair",
+  "subject": "pulse-enable",
+  "run_id": "demo-42",
+  "phase": "post_fix",
+  "fault_removed": true,
+  "normal_preserved": false
+}

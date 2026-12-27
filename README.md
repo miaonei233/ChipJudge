@@ -11,7 +11,7 @@ English | [简体中文](README_zh.md)
 
 A report can score 4/4 and still get a counter value wrong. In v0.7, `review` scores the structure of an agent handoff and optionally checks its samples against a VCD or FST you supply. It reports the two results separately.
 
-The table covers the four standalone checks. For `review`, inspect `facts` separately. A score-only run also exits 0.
+The table covers the four standalone checks. For `review`, inspect `facts` and `support` separately. A score-only run also exits 0.
 
 | Verdict | Text Output | Exit Code | Meaning |
 |---|---|---|---|
@@ -52,7 +52,7 @@ python -m pip install ".[ast,fst]"
 
 ### Reproduce a wrong reading in a 4/4 report
 
-Run from the v0.7.0 source directory. The first command checks the [sample report](examples/agent-report.json) for a conclusion, evidence, verification status and follow-up or closure. The second command needs the FST extra.
+Run from this source checkout. The first command checks the [sample report](examples/agent-report.json) for a conclusion, evidence, verification status and follow-up or closure. The second command needs the FST extra.
 
 ```bash
 python -m chipjudge review --report examples/agent-report.json
@@ -65,9 +65,18 @@ The first run scores 4/4 with no waveform verdict. The second should exit 2. At 
 波形采样 FAIL tb_counter.u_dut.cnt at 20 ns (post-edge): expected 00000010, observed 00000001
 结构 4/4
 未核验：正文、波形来源、根因及修复效果
+实测 [0] tb_counter.u_dut.cnt @ 20 ns (post-edge) = 00000001
 ```
 
 Add `--json` for `structure.items`, `facts` and `not_verified`. Without a waveform, `facts` is null. Only a waveform PASS sets `matched_checks` to the number of matching checks. Otherwise it is null. The prose can still be wrong. See the [report format and exit codes](AGENT_REVIEW.md).
+
+### v0.8 development checkout
+
+Run from this branch. The published v0.7.0 lacks this check. The sample matches 1, but the explicit conclusion claims 2. Expect 4/4, facts PASS, support FAIL and exit 2. See the [review guide](AGENT_REVIEW.md) for reviewer records and period specifications.
+
+```sh
+python -m chipjudge review --report examples/point-conflict.json --waveform tests/fixtures/counter.fst
+```
 
 ### Python API
 
@@ -138,7 +147,7 @@ Output (exit code `2`):
 
 | CLI Command | Python API |
 |---|---|
-| `chipjudge review --report report.json [--waveform run.vcd]` | `score_report(report)`, `review_report(report, waveform=None)` |
+| `chipjudge review --report report.json [--waveform run.vcd] [--basis record.json]` | `score_report(report)`, `review_report(report, waveform=None, basis=None)` |
 | `chipjudge judge-patch --rtl-dir rtl --patch fix.patch --allowed dut.sv` | `check_patch(root, patch, allowed)` |
 | `chipjudge check-samples --waveform run.vcd --samples samples.json` | `check_samples(waveform, samples)` |
 | `chipjudge check-coverage --waveform run.fst --config interface.json` | `check_coverage(waveform, config, hits=None)` |

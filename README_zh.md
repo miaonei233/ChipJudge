@@ -11,7 +11,7 @@
 
 一份调试报告可以四项齐全，同时把计数器的值读错。v0.7 的 `review` 给交付说明打结构分，还能对照独立指定的 VCD 或 FST 核验采样。两项结果分开显示。
 
-以下判决适用于四个独立检查命令。使用 `review` 时请单独查看 `facts`，仅评分也会退出 0。
+以下判决适用于四个独立检查命令。使用 `review` 时请分开查看 `facts` 和 `support`，仅评分也会退出 0。
 
 | 判决 | 文本输出 | 退出码 | 含义 |
 |---|---|---|---|
@@ -52,7 +52,7 @@ python -m pip install ".[ast,fst]"
 
 ### 先复现一次满分报告中的错误
 
-在 v0.7.0 源码根目录运行。第一条只检查[样例报告](examples/agent-report.json)是否包含结论、依据、验证状态和后续动作或收尾依据。第二条需安装 FST 依赖。
+在本分支源码根目录运行。第一条只检查[样例报告](examples/agent-report.json)是否包含结论、依据、验证状态和后续动作或收尾依据。第二条需安装 FST 依赖。
 
 ```bash
 python -m chipjudge review --report examples/agent-report.json
@@ -65,9 +65,18 @@ python -m chipjudge review --report examples/agent-report.json --waveform tests/
 波形采样 FAIL tb_counter.u_dut.cnt at 20 ns (post-edge): expected 00000010, observed 00000001
 结构 4/4
 未核验：正文、波形来源、根因及修复效果
+实测 [0] tb_counter.u_dut.cnt @ 20 ns (post-edge) = 00000001
 ```
 
 加 `--json` 可查看 `structure.items`、`facts` 和 `not_verified`。未传波形时 `facts` 为 null。全部采样符合时 `matched_checks` 给出通过的波形检查项数，其他情况为 null。即使采样正确，正文仍可能写错。工具不读自由文本来判断根因。详见[报告格式与退出码](AGENT_REVIEW.md)。
+
+### v0.8 开发版
+
+在本分支源码目录中运行下方命令。发布版 v0.7.0 不包含这项检查。采样写 1，结论写 2，工具实测为 1。结构 4/4，采样 PASS，结论依据 FAIL，退出 2。独立作业记录和周期规格的用法见[交付指南](AGENT_REVIEW.md)。
+
+```sh
+python -m chipjudge review --report examples/point-conflict.json --waveform tests/fixtures/counter.fst
+```
 
 ### Python API
 
@@ -138,7 +147,7 @@ chipjudge check-samples --waveform clock.vcd --samples samples.json --json
 
 | CLI 命令 | Python API |
 |---|---|
-| `chipjudge review --report report.json [--waveform run.vcd]` | `score_report(report)`, `review_report(report, waveform=None)` |
+| `chipjudge review --report report.json [--waveform run.vcd] [--basis record.json]` | `score_report(report)`, `review_report(report, waveform=None, basis=None)` |
 | `chipjudge judge-patch --rtl-dir rtl --patch fix.patch --allowed dut.sv` | `check_patch(root, patch, allowed)` |
 | `chipjudge check-samples --waveform run.vcd --samples samples.json` | `check_samples(waveform, samples)` |
 | `chipjudge check-coverage --waveform run.fst --config interface.json` | `check_coverage(waveform, config, hits=None)` |

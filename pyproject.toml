@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chipjudge"
-version = "0.7.0"
+version = "0.8.0.dev0"
 description = "Offline agent report scoring, waveform verification, RTL patch and coverage checks."
 readme = "README.md"
 license = "MIT"

@@ -225,7 +225,7 @@ def check_samples(waveform, samples) -> Result:
     return replace(_check_samples(waveform, samples, isolate=True), scope="waveform_observations")
 
 
-def _check_samples(waveform, samples, *, isolate) -> Result:
+def _check_samples(waveform, samples, *, isolate, observations=None) -> Result:
     try:
         if not isinstance(samples, list) or not samples:
             raise ValueError("Expected a nonempty sample list")
@@ -233,13 +233,13 @@ def _check_samples(waveform, samples, *, isolate) -> Result:
             _validate_sample(item, i)
         if isolate and Path(waveform).suffix.lower() == ".fst":
             from ._fst_worker import run_fst
-            return run_fst(waveform, samples=samples)
+            return run_fst(waveform, samples=samples, observations=observations)
         missing = ""
         with open_waveform(waveform, vcd_signals=(item["signal"] for item in samples)) as wave:
             bounds = wave.time_bounds_ns()
             if bounds is None:
                 raise ValueError("Missing waveform times")
-            for item in samples:
+            for index, item in enumerate(samples):
                 signal = item["signal"]
                 matches = wave.resolve_signal(signal)
                 if len(matches) != 1:
@@ -247,6 +247,10 @@ def _check_samples(waveform, samples, *, isolate) -> Result:
                     continue
                 if "start_ns" in item:
                     result = _window(wave, matches[0], item)
+                    if observations is not None:
+                        record = {k: str(v) for k, v in item.items() if k != "signal"}
+                        observations.append({"index": index, "signal": signal, "window": record,
+                                             "status": result.status.value, "reason": result.reason})
                     if result.status == Status.FAIL:
                         return result
                     missing = result.reason or missing
@@ -258,7 +262,11 @@ def _check_samples(waveform, samples, *, isolate) -> Result:
                     observed = wave.value_at(matches[0], t, before=phase == "pre-edge")
                 if not observed or not re.fullmatch("[01xz]+", observed):
                     missing = f"{where}: no unique four-state sample"
-                elif observed != item["value"].lower():
+                    continue
+                if observations is not None:
+                    observations.append({"index": index, "signal": signal, "time_ns": str(t),
+                                         "phase": phase, "observed": observed})
+                if observed != item["value"].lower():
                     return Result(Status.FAIL, f"{where}: expected {item['value']}, observed {observed}")
         return Result(Status.ABSTAIN, missing) if missing else Result(Status.PASS)
     except _INPUT_ERRORS as exc:

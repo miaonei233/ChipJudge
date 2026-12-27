@@ -40,6 +40,7 @@ def _arguments(argv):
                                  help="Score a structured handoff and optionally verify waveform claims")
     review.add_argument("--report", required=True, type=Path, help="Agent JSON file or - for UTF-8 stdin")
     review.add_argument("--waveform", type=Path, help="Check evidence.samples against this VCD or FST")
+    review.add_argument("--basis", type=Path, help="Independent reviewer specification or run record")
     for cmd in (patch, wave, files, coverage, review):
         cmd.add_argument("--json", action="store_true", help="Print the verdict with its scope and limits")
     return parser.parse_args(argv)
@@ -53,7 +54,18 @@ def _execute(args, data):
     if args.action == "review":
         report = (loads(sys.stdin.buffer.read().decode("utf-8-sig"))
                   if args.report == Path("-") else _read(args.report))
-        return review_report(report, waveform=args.waveform)
+        basis = None
+        if args.basis is not None:
+            try:
+                if args.report != Path("-") and args.report.resolve() == args.basis.resolve():
+                    raise ValueError("Report cannot supply its own review basis")
+                basis = _read(args.basis)
+            except (OSError, ValueError, ArithmeticError):
+                # A bad external record must not mask a separate measured mismatch.
+                basis = {}
+            if not isinstance(basis, dict):
+                basis = {}
+        return review_report(report, waveform=args.waveform, basis=basis)
     if args.action == "judge-patch":
         return check_patch(args.rtl_dir, data, args.allowed)
     if args.action == "check-samples":
@@ -68,14 +80,29 @@ def _execute(args, data):
 
 def _print_review(result):
     fact = result.facts
+    support = result.support
+    if support is not None and (fact is None or fact.status != Status.FAIL):
+        print(f"结论依据 {support.status.value} {support.reason}")
     if fact is None:
-        print("仅检查结构，波形未核验")
+        print("仅检查结构，波形未核验" if support is None else "波形未核验")
     elif fact.status == Status.PASS:
         print(f"波形采样 PASS（共核对 {result.matched_checks} 项）")
     else:
         print(f"波形采样 {fact.status.value} {fact.reason}".rstrip())
     print(f"结构 {result.structure.score}/4")
     print("未核验：正文、波形来源、根因及修复效果")
+    if support is not None and fact is not None and fact.status == Status.FAIL:
+        print(f"结论依据 {support.status.value} {support.reason}")
+    for row in result.observations[:3]:
+        if "observed" in row:
+            print(f"实测 [{row['index']}] {row['signal']} @ {row['time_ns']} ns "
+                  f"({row['phase']}) = {row['observed']}")
+        else:
+            window = row["window"]
+            print(f"窗口 [{row['index']}] {row['signal']} "
+                  f"[{window['start_ns']}, {window['end_ns']}) ns {row['status']}")
+    if len(result.observations) > 3:
+        print("其余记录见 --json")
     if result.structure.hint:
         print(result.structure.hint)
 
@@ -119,7 +146,7 @@ def main(argv=None):
     else:
         print(result.status.value, result.reason)
     if isinstance(result, Review):
-        if result.facts is None:
-            return 0  # Only the requested structure check ran. No factual verdict.
-        result = result.facts
+        result = result.decision
+        if result is None:
+            return 0  # Only structure was requested.
     return {Status.PASS: 0, Status.FAIL: 2, Status.ABSTAIN: 3}[result.status]

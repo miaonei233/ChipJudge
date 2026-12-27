@@ -1,7 +1,8 @@
 """Score the structure of an agent handoff, without grading its prose."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from .checks import Result, Status, _validate_sample, check_samples
+from .checks import Result, Status, _validate_sample, _check_samples
+from .claims import KINDS, check_conclusion
 
 
 _HINTS = {
@@ -48,7 +49,7 @@ def _valid_samples(samples):
                 _validate_sample(item, i)
             except (ValueError, ArithmeticError):
                 continue
-            yield item
+            yield i, item
 
 
 def _samples_ok(samples):
@@ -66,7 +67,7 @@ def score_report(report):
     verification = _section(report, "verification")
     follow = _section(report, "follow_up")
     items = {
-        "conclusion": (conclusion.get("kind") in ("observation", "hypothesis", "proposal")
+        "conclusion": (conclusion.get("kind") in KINDS
                        and _text(conclusion, "subject", "claim")),
         "evidence": (_text(evidence, "source") and
                      (_samples_ok(evidence["samples"]) if "samples" in evidence
@@ -83,26 +84,45 @@ class Review:
     structure: Structure
     facts: Result | None
     matched_checks: int | None = None
+    observations: tuple[dict, ...] = ()
+    support: Result | None = None
+
+    @property
+    def decision(self):
+        """Return only a requested check, never a verdict on the prose."""
+        if self.facts is not None and self.facts.status == Status.FAIL:
+            return self.facts
+        if self.support is not None and self.support.status != Status.PASS:
+            return self.support
+        return self.facts if self.facts is not None else self.support
 
     def as_dict(self):
         return {"scope": "agent_review", "structure": self.structure.as_dict(),
                 "matched_checks": self.matched_checks,
+                "observations": list(self.observations),
+                "support": self.support.as_dict() if self.support is not None else None,
                 "facts": self.facts.as_dict() if self.facts is not None else None,
                 "not_verified": ["prose", "source_identity", "root_cause", "repair_correctness"]}
 
 
-def review_report(report, *, waveform=None):
+def review_report(report, *, waveform=None, basis=None):
     """Only a caller-supplied waveform authorizes checking the reported samples."""
     structure = score_report(report)
     facts = None
     matched = None
+    records = []
     if waveform is not None:
         samples = _section(report, "evidence").get("samples")
         valid = list(_valid_samples(samples))
-        facts = check_samples(waveform, valid)
+        # Preserve original sample indices when invalid siblings are skipped.
+        facts = _check_samples(waveform, [item for _, item in valid], isolate=True, observations=records)
+        facts = replace(facts, scope="waveform_observations")
+        for row in records:
+            row["index"] = valid[row["index"]][0]
         if valid and len(valid) != len(samples) and facts.status != Status.FAIL:
             facts = Result(Status.ABSTAIN, "Invalid sample entries", facts.scope)
         # The checker can stop at the first mismatch. Only PASS confirms the full list.
         if facts.status == Status.PASS:
             matched = len(valid)
-    return Review(structure, facts, matched)
+    support = check_conclusion(report, records, basis, waveform)
+    return Review(structure, facts, matched, tuple(records), support)
