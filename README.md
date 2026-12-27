@@ -1,18 +1,77 @@
 # ChipJudge
 
-**Offline checks for RTL patches and simulation evidence · v0.6.0 · Python 3.10+ · [MIT](LICENSE)**
+[![CI](https://github.com/miaonei233/ChipJudge/actions/workflows/ci.yml/badge.svg)](https://github.com/miaonei233/ChipJudge/actions/workflows/ci.yml)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Release v0.7.0](https://img.shields.io/badge/release-v0.7.0-informational)](https://github.com/miaonei233/ChipJudge/releases/tag/v0.7.0)
 
-ChipJudge checks an RTL diff, a waveform claim, required ready/valid scenarios, or a file manifest. Run it from a terminal, CI job or coding agent. Each verdict covers one check. Your simulator produces the waveform and your verification plan supplies the expected behavior.
+English | [简体中文](README_zh.md)
 
-验证工程师可以用 ChipJudge 复核 AI 或同事交来的补丁和仿真结果。例如，时钟周期符合要求，某一拍的高电平却短了 1 ns。只看周期会放过它，加入脉宽要求就能定位这一拍。
+**Offline review of chip debug reports, RTL patches, waveforms and interface coverage.**
 
-> **从 [v0.4.1](https://github.com/miaonei233/ChipJudge/tree/v0.4.1) 升级**　这是一次不兼容更新。旧版任务入口、MCP、内置仿真与综合、变异测试、候选排名、根因等级、HTML 报告及 FSDB 直读已移除。请在外部执行仿真，准备 VCD 或 FST，按下表选用独立命令。依赖旧流程的项目可继续固定在 v0.4.1。
+A report can score 4/4 and still get a counter value wrong. In v0.7, `review` scores the structure of an agent handoff and optionally checks its samples against a VCD or FST you supply. It reports the two results separately.
 
-## 快速试用 · Quick start
+The table covers the four standalone checks. For `review`, inspect `facts` separately. A score-only run also exits 0.
 
-在仓库根目录运行 `python -m pip install .` 即可核对 VCD 和文件摘要。需要 RTL 与 FST 支持时使用 `python -m pip install ".[ast,fst]"`，补丁检查还需要 Git。
+| Verdict | Text Output | Exit Code | Meaning |
+|---|---|---|---|
+| `PASS` | `OK` | `0` | Only the requested check passed within its declared `scope`. |
+| `FAIL` | `FAIL <reason>` | `2` | Explicit contradiction, policy violation, or required scenario/checker hit confirmed at zero. |
+| `ABSTAIN` | `ABSTAIN <reason>` | `3` | Missing/ambiguous evidence, incomplete recording, missing optional dependency, or audit-log error. |
 
-下面的例子只用 VCD。上升沿分别在 3、13、23 ns，第二个高脉冲持续 3 ns，规格要求 4 ns。把代码保存为 `demo.py`，执行 `python demo.py`。
+A `PASS` on waveform observations never proves a root cause or overall repair correctness — check `scope` and `not_verified` in `--json` output (or `result.as_dict()` in Python).
+
+> **Upgrading from [v0.4.1](https://github.com/miaonei233/ChipJudge/tree/v0.4.1)** — Starting in v0.6, the legacy task runner, MCP server, built-in simulation/synthesis, mutation testing, candidate ranking, causal evidence levels, HTML reports, and direct FSDB reader have been removed. Run simulations externally, supply VCD or FST (if you use commercial FSDB waveforms, export a scoped VCD/FST inside your EDA environment first), and call the standalone commands below. Projects relying on the legacy workflow can stay pinned to `v0.4.1`.
+
+## Installation
+
+Install directly from GitHub:
+
+```bash
+# Core: VCD checks and SHA-256 manifest checks (zero third-party dependencies)
+python -m pip install "git+https://github.com/miaonei233/ChipJudge.git@v0.7.0"
+
+# Full: add RTL AST patch checking and compressed FST reading
+python -m pip install "chipjudge[ast,fst] @ git+https://github.com/miaonei233/ChipJudge.git@v0.7.0"
+```
+
+Or from a local checkout:
+
+```bash
+python -m pip install .
+python -m pip install ".[ast,fst]"
+```
+
+| Capability | Extra Dependencies |
+|---|---|
+| `review` (JSON/VCD), `check-samples` (`.vcd`), `check-coverage` (`.vcd`), `check-hashes` | Python 3.10+ stdlib only |
+| `judge-patch` | `pyslang` (`[ast]`) and `git` |
+| `.fst` waveform reading | `pylibfst` (`[fst]`) |
+
+## Quick Start
+
+### Reproduce a wrong reading in a 4/4 report
+
+Run from the v0.7.0 source directory. The first command checks the [sample report](examples/agent-report.json) for a conclusion, evidence, verification status and follow-up or closure. The second command needs the FST extra.
+
+```bash
+python -m chipjudge review --report examples/agent-report.json
+python -m chipjudge review --report examples/agent-report.json --waveform tests/fixtures/counter.fst
+```
+
+The first run scores 4/4 with no waveform verdict. The second should exit 2. At 20 ns after the update, the report says 2 and the waveform shows 1. The CLI prints the scope warning in Chinese.
+
+```text
+波形采样 FAIL tb_counter.u_dut.cnt at 20 ns (post-edge): expected 00000010, observed 00000001
+结构 4/4
+未核验：正文、波形来源、根因及修复效果
+```
+
+Add `--json` for `structure.items`, `facts` and `not_verified`. Without a waveform, `facts` is null. Only a waveform PASS sets `matched_checks` to the number of matching checks. Otherwise it is null. The prose can still be wrong. See the [report format and exit codes](AGENT_REVIEW.md).
+
+### Python API
+
+The VCD below has rising edges at 3, 13, and 23 ns. The second high pulse lasts 3 ns (13–16 ns) instead of 4 ns. Save as `demo.py` and run `python demo.py`.
 
 ```python
 from pathlib import Path
@@ -48,31 +107,141 @@ $enddefinitions $end
     print(result.status.value, result.reason)
 ```
 
-第一行应为 `PASS`，第二行应为 `FAIL`，指出 13–16 ns 的高脉宽偏短。
+Expected output:
 
-## 命令与接口 · CLI and Python API
+```text
+PASS
+FAIL tb.clk [0, 30) ns: high_ns from 13 to 16 ns, observed 3 ns, expected 4 +/- 0 ns
+```
 
-| CLI | Python API |
+### CLI with `--json`
+
+The demo uses a temporary directory. For CLI reuse, change the assignment to `wave = Path("clock.vcd")`, rerun it, and save the following as `samples.json`.
+
+```json
+[{"signal": "tb.clk", "start_ns": 0, "end_ns": 30, "period_ns": 10, "high_ns": 4, "tolerance_ns": 0}]
+```
+
+Run:
+
+```bash
+chipjudge check-samples --waveform clock.vcd --samples samples.json --json
+```
+
+Output (exit code `2`):
+
+```json
+{"status":"FAIL","scope":"waveform_observations","reason":"tb.clk [0, 30) ns: high_ns from 13 to 16 ns, observed 3 ns, expected 4 +/- 0 ns","not_verified":["root_cause","repair_correctness","scenario_coverage","checker_hits"]}
+```
+
+## CLI and Python API Overview
+
+| CLI Command | Python API |
 |---|---|
+| `chipjudge review --report report.json [--waveform run.vcd]` | `score_report(report)`, `review_report(report, waveform=None)` |
 | `chipjudge judge-patch --rtl-dir rtl --patch fix.patch --allowed dut.sv` | `check_patch(root, patch, allowed)` |
 | `chipjudge check-samples --waveform run.vcd --samples samples.json` | `check_samples(waveform, samples)` |
-| `chipjudge check-coverage --waveform run.fst --config interface.json --patch fix.patch` | `check_coverage(waveform, config, hits=None)` |
+| `chipjudge check-coverage --waveform run.fst --config interface.json` | `check_coverage(waveform, config, hits=None)` |
 | `chipjudge check-hashes --root rtl --manifest hashes.json` | `check_hashes(root, expected)` |
 
-`--allowed` 由审核方列出允许改动的 .v 或 .sv 文件，测试台排除在外。可同时列入供解析用的 .svh 头文件，对无法确认所有引用处影响的头文件改动返回 ABSTAIN。补丁仅应用到临时副本。
-VCD 或 FST 采样清单示例为 `[{"signal":"top.valid","time_ns":12,"phase":"pre-edge","value":"x"}]`。文件清单将相对路径映射到 SHA-256 十六进制值。
+The package also exports `open_waveform`, `Result`, and `Status` for programmatic use.
 
-波形超过 200,000,000 字节时拒读。单点采样必须写明 `phase`，`pre-edge` 取该时刻之前的值，`post-edge` 取该时刻更新结束后的值。
-同一清单也可核对单比特区间，例如 `[{"signal":"top.clk","start_ns":20,"end_ns":30,"transition":"none"}]`。起点取更新后值，终点取更新前值，只算区间内部的跳变。用 `"transition":"any"` 要求至少一次已知的 0→1 或 1→0，或将 transition 换为 `"value":"0"` 或 `"value":"1"` 要求全程保持。每个时间戳只看最终值。记录越界、暂停记录或信号不唯一返回 ABSTAIN。X/Z 不能算有效跳变，已有明确反例仍报 FAIL。没有独立的使能条件或复位窗口时，不从跳变推断停钟原因。
+- `--json` is supported on all five CLI commands and matches `result.as_dict()`.
+- `--patch <file>` is optional on `check-samples`, `check-coverage`, and `check-hashes` (and required on `judge-patch`). When passed, its SHA-256 digest is recorded alongside the verdict in the audit log.
 
-时钟示例为 `[{"signal":"top.clk","start_ns":0,"end_ns":50,"period_ns":10,"high_ns":4,"low_ns":6,"tolerance_ns":0.1}]`。周期按相邻上升沿量，高、低脉宽分别按上升到下降、下降到上升量。三项至少指定一项，必须给出绝对容差（单位 ns，含边界，精确比较填 0）。每个完整间隔单独比较。只配对严格位于窗口内部的沿，不跨 X/Z。某项无完整间隔、存在未知电平或截断段已超过上限时返回 ABSTAIN，已量到的明确违规优先报 FAIL。请按规格选取时钟使能后、复位外的稳定窗口。
+## Check Reference
 
-覆盖检查按 `{"clock":"tb.clk","valid":"tb.v","ready":"tb.r","required":["handshake","stall"]}` 映射单比特信号，每个有效时钟上升沿取沿前值。可选的 `sel` 限定当前通道。多路竞争要求至少两路原始请求同时为高。
-如需核对外部检查器，在配置添加 `"checkers":["stable"]`，用 `--hits assertion_hits.json` 提供 `{"stable":2}`。零次为失败，缺少数据则无法确认。
-每次 CLI 调用追加一条记录到 `~/.chipjudge/audit.jsonl`，写后设为只读。审核方可用 `CHIPJUDGE_AUDIT_LOG` 指定路径。未传 `--patch` 时补丁哈希为空。
+### `judge-patch` — RTL Patch Policy & AST Safety
 
-每条命令只判断本项。PASS 输出 `OK` 并退出 0，FAIL 和 ABSTAIN 附原因，分别退出 2 和 3。
+Applies a unified diff to a **temporary copy** while keeping the original source tree read-only. Requires `pyslang` and `git`.
 
-在子命令后加 `--json` 可查看 `status`、`scope`、`reason` 和 `not_verified`。Python API 返回结果的 `as_dict()` 提供同样的内容。
+- **Strict allowlist (`--allowed`)**: Only existing `.v`, `.sv`, or `.svh` files explicitly listed by the reviewer may be edited (testbenches excluded). Header edits are checked for violations first. If their effect on all including modules is unclear, the result is `ABSTAIN`.
+- Pre-existing RTL syntax errors yield `ABSTAIN`. Syntax errors introduced by the patch yield `FAIL`. Empty edits, file additions or deletions, renames and binary patches are rejected.
+- **Preprocessor & assertion protection**: Blocks newly added preprocessor directives (`` `define ``, `` `undef ``, `` `include ``, `` `timescale ``, `` `default_nettype ``, `` `celldefine ``, `` `endcelldefine ``, `` `pragma ``, `` `line ``) and catches deleted or weakened SVA/vendor assertion macros (including assertions inside inactive `` `ifdef `` blocks).
+- **Simulation-only & split-brain guards**: Blocks newly added `force`, `release`, `deassign`, `initial`, `#delay`, procedural `##delay`, and non-allowlisted `$tasks` (standard synthesizable functions like `$clog2`/`$bits` and clean elaboration severity tasks in `generate if/case` remain allowed). Detects newly introduced behavioral token divergence across edited tool conditionals (`SYNTHESIS`, `SYNTH`, `SIM`, `SIMULATION`, `VERILATOR`, `ICARUS`, `IVERILOG`, `VCS`, `XCELIUM`, `INCA`, `NCVERILOG`, `MODELSIM`, `QUESTA`, `SIMULATOR`, `RTL_SIM`, `FUNC_SIM`, `__ICARUS__`, `__VERILATOR__`).
 
-覆盖扫描完成后，`counts` 给出所要求场景的已确认命中拍数。例如 `"counts":{"handshake":2}` 表示在两个有效沿发生握手。它可以满足“至少发生一次”，但不满足“只收一拍”。若场景出现在 `uncertain_counts` 中，计数只是下限。未完成扫描时 JSON 不提供计数，Python 的 `result.counts` 为 `None`。多拍协议需要单独核对事务数、顺序与响应内容。
+### `check-samples` — Four-State Points, Windows & Clock Timing
+
+Reads VCD or FST waveforms up to `200,000,000` bytes (200 MB). Larger files are rejected with `ABSTAIN`.
+
+- **Point samples**: Must specify `phase` — `pre-edge` (before updates at `time_ns`) or `post-edge` (after updates settle at `time_ns`):
+  ```json
+  [{"signal": "top.valid", "time_ns": 12, "phase": "pre-edge", "value": "x"}]
+  ```
+- **Single-bit windows** `[start_ns, end_ns)`: Post-edge at `start_ns` to pre-edge at `end_ns`, counting only transitions strictly inside the window. Use `"transition": "any"` (at least one known `0→1` or `1→0`), `"transition": "none"` (no transitions), or `"value": "0"` / `"value": "1"` (held constant throughout):
+  ```json
+  [{"signal": "top.clk", "start_ns": 20, "end_ns": 30, "transition": "none"}]
+  ```
+  Incomplete recordings, paused dumps (`$dumpoff`), or ambiguous signal paths return `ABSTAIN`. `X`/`Z` cannot satisfy a transition, though explicit contradictions still return `FAIL`. Do not infer why a clock stopped without an independent enable/reset window.
+- **Clock timing**: Specify at least one of `period_ns` (rising-to-rising), `high_ns` (rising-to-falling), or `low_ns` (falling-to-rising), plus a nonnegative absolute `tolerance_ns` (`0` for exact match, inclusive bounds):
+  ```json
+  [{"signal": "top.clk", "start_ns": 0, "end_ns": 50, "period_ns": 10, "high_ns": 4, "low_ns": 6, "tolerance_ns": 0.1}]
+  ```
+  Only complete intervals strictly inside the window are paired; segments never bridge `X`/`Z`. If a metric has no complete interval, encounters unknown levels, or has a truncated segment exceeding the upper limit, it returns `ABSTAIN`; explicit violations take precedence and return `FAIL`. Select a stable window after reset and clock enable.
+
+### `check-coverage` — Ready/Valid Scenario Counts & Checker Hits
+
+Samples single-bit signals on the pre-edge of every rising `clock` edge outside active reset.
+
+Configuration fields:
+
+| Field | Required | Description |
+|---|---|---|
+| `clock`, `valid`, `ready` | Yes | Single-bit hierarchical signal names. |
+| `required` | Yes | Nonempty list of required events from: `handshake`, `stall`, `last`, `non_last`, `last_stall`, `non_last_stall`, `contention`. |
+| `last` | If any `*last*` event is required | Single-bit last-beat indicator. |
+| `sel` | No | Optional channel select; `valid` is gated with `sel`. |
+| `reset` | No | Object `{"signal": "tb.rst_n", "active": 0}` (`active` is `0` or `1`). Rising edges during reset are skipped. |
+| `requests` | If `contention` is required | At least 2 distinct (non-aliased) raw request signals; `contention` requires ≥2 high simultaneously. |
+| `checkers` | No | External assertion/checker names verified via `--hits <file>` (e.g. `{"stable": 2}`). Zero hits returns `FAIL`; missing hits returns `ABSTAIN`. |
+
+Example `interface.json`:
+
+```json
+{
+  "clock": "tb.clk",
+  "reset": {"signal": "tb.rst_n", "active": 0},
+  "valid": "tb.valid",
+  "ready": "tb.ready",
+  "last": "tb.last",
+  "requests": ["tb.req0", "tb.req1"],
+  "required": ["handshake", "stall", "contention"]
+}
+```
+
+Example CLI output with `--json` (exit code `0`):
+
+```json
+{"status":"PASS","scope":"scenario_coverage","reason":"","not_verified":["root_cause","repair_correctness","checker_hits"],"counts":{"handshake":1,"stall":1,"contention":1},"uncertain_counts":[]}
+```
+
+- `counts` records confirmed rising-edge cycle hits for each required event (available only after the full waveform scan completes; otherwise omitted in JSON and `None` in Python).
+- `handshake: 2` can satisfy "occurred at least once", not "accepted exactly once". Multi-beat protocols require separate transaction-count, ordering, and response checks.
+- Any event listed in `uncertain_counts` encountered `X`/`Z` or clock glitches; its count is a **lower bound**.
+
+### `check-hashes` — Manifest Integrity
+
+Maps relative POSIX paths (no `\`, `:`, `..`, absolute paths, or symlinks escaping `--root`) to 64-character SHA-256 hex digests:
+
+```json
+{"dut.sv": "0123456789abcdef..."}
+```
+
+## Audit Log
+
+Every CLI invocation appends one JSON line (UTC timestamp, command, `patch_sha256`, and verdict fields) to `~/.chipjudge/audit.jsonl`, setting the file read-only (`0o400`) between calls. Set `CHIPJUDGE_AUDIT_LOG` to override the log path in CI, read-only home directories, or isolated reviews. If the audit log cannot be written safely, the CLI returns `ABSTAIN` (exit `3`, scope `audit_log`) rather than reporting `PASS`.
+
+## Using with Coding Agents & CI
+
+- For `review`, exit 0 may mean only that scoring finished. If waveform verification is required, require `facts.status` to be `PASS` and check that the selected samples cover the intended behavior. Exit 2 signals a mismatch and 3 means unresolved.
+- **Anchor on independent specs**: Derive expected values from the specification, verification plan, or external checker config — never from the submitter's own summary.
+- **Check both failure removal and normal behavior**: When reviewing a fix, verify the buggy behavior is gone and that expected valid pulses/handshakes still occur.
+- **Keep raw `--json` artifacts**: Attach the original JSON output, exit code, and relevant audit record so human reviewers can verify what was (and was not) checked.
+
+## Development & Testing
+
+```bash
+python -B -m unittest discover -s tests -v
+```
+
+See [GitHub Releases](https://github.com/miaonei233/ChipJudge/releases) for version history and release notes.

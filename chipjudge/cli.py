@@ -69,10 +69,13 @@ def _execute(args, data):
 def _print_review(result):
     fact = result.facts
     if fact is None:
-        print("波形未核验")
+        print("仅检查结构，波形未核验")
+    elif fact.status == Status.PASS:
+        print(f"波形采样 PASS（共核对 {result.matched_checks} 项）")
     else:
         print(f"波形采样 {fact.status.value} {fact.reason}".rstrip())
     print(f"结构 {result.structure.score}/4")
+    print("未核验：正文、波形来源、根因及修复效果")
     if result.structure.hint:
         print(result.structure.hint)
 

@@ -82,9 +82,11 @@ def score_report(report):
 class Review:
     structure: Structure
     facts: Result | None
+    matched_checks: int | None = None
 
     def as_dict(self):
         return {"scope": "agent_review", "structure": self.structure.as_dict(),
+                "matched_checks": self.matched_checks,
                 "facts": self.facts.as_dict() if self.facts is not None else None,
                 "not_verified": ["prose", "source_identity", "root_cause", "repair_correctness"]}
 
@@ -93,10 +95,14 @@ def review_report(report, *, waveform=None):
     """Only a caller-supplied waveform authorizes checking the reported samples."""
     structure = score_report(report)
     facts = None
+    matched = None
     if waveform is not None:
         samples = _section(report, "evidence").get("samples")
         valid = list(_valid_samples(samples))
         facts = check_samples(waveform, valid)
         if valid and len(valid) != len(samples) and facts.status != Status.FAIL:
             facts = Result(Status.ABSTAIN, "Invalid sample entries", facts.scope)
-    return Review(structure, facts)
+        # The checker can stop at the first mismatch. Only PASS confirms the full list.
+        if facts.status == Status.PASS:
+            matched = len(valid)
+    return Review(structure, facts, matched)

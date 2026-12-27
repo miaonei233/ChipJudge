@@ -37,6 +37,8 @@ class ReviewCliTests(unittest.TestCase):
         self.assertIn("4/4", lines[1])
         row = json.loads(self.invoke(2, *args, "--json"))
         self.assertEqual(row["facts"]["status"], "FAIL")
+        self.assertIsNone(row["matched_checks"])
+        self.assertIn("正文", lines[2])
         log = self.log.read_text(encoding="utf8").splitlines()
         self.assertEqual(len(log), 2)
         event = json.loads(log[-1])
@@ -49,9 +51,11 @@ class ReviewCliTests(unittest.TestCase):
         row = json.loads(self.invoke(0, "--report", self.report, "--json"))
         self.assertEqual(row["structure"]["score"], 4)
         self.assertIsNone(row["facts"])
+        self.assertIsNone(row["matched_checks"])
         self.assertNotIn("PASS", str(row))
         lines = self.invoke(0, "--report", "-", stdin=b'{"evidence":{}}').splitlines()
-        self.assertEqual(len(lines), 3)
+        self.assertEqual(len(lines), 4)
+        self.assertIn("未核验", lines[2])
         self.assertIn("0/4", lines[1])
 
     def test_correct_claim_from_stdin(self):
@@ -59,13 +63,29 @@ class ReviewCliTests(unittest.TestCase):
         row = json.loads(self.invoke(0, "--report", "-", "--waveform", self.wave, "--json",
                                      stdin=json.dumps(obj).encode()))
         self.assertEqual(row["structure"]["score"], 1)
+        self.assertEqual(row["matched_checks"], 1)
         self.assertEqual(row["facts"]["status"], "PASS")
+
+    def test_matched_samples_do_not_certify_contradictory_prose(self):
+        row = dict(self.row, conclusion={"kind": "observation", "subject": "tb.valid",
+                                         "claim": "High immediately before 15 ns"})
+        row["evidence"]["samples"] = [dict(SAMPLE, value="0"), dict(SAMPLE, phase="post-edge")]
+        data = json.dumps(row).encode()
+        args = ("--report", "-", "--waveform", self.wave)
+        lines = self.invoke(0, *args, stdin=data).splitlines()
+        self.assertIn("PASS", lines[0])
+        self.assertIn("2 项", lines[0])
+        self.assertIn("正文", lines[2])
+        result = json.loads(self.invoke(0, *args, "--json", stdin=data))
+        self.assertEqual(result["matched_checks"], 2)
+        self.assertIn("prose", result["not_verified"])
 
     def test_unavailable_evidence(self):
         row = json.loads(self.invoke(3, "--report", self.report, "--json",
                                      "--waveform", self.root / "missing.fst"))
         self.assertEqual(row["structure"]["score"], 4)
         self.assertEqual(row["facts"]["status"], "ABSTAIN")
+        self.assertIsNone(row["matched_checks"])
 
     def test_invalid_input_gets_no_score(self):
         for data in (b"bad text", b'"only text"', b'{"verification": {}, "verification": {}}',
