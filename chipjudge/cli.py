@@ -40,6 +40,7 @@ def _arguments(argv):
                                  help="Score a structured handoff and optionally verify waveform claims")
     review.add_argument("--report", required=True, type=Path, help="Agent JSON file or - for UTF-8 stdin")
     review.add_argument("--waveform", type=Path, help="Check evidence.samples against this VCD or FST")
+    review.add_argument("--log", type=Path, help="Check a structured claim against a single UTF-8 run log")
     review.add_argument("--basis", type=Path, help="Independent reviewer specification or run record")
     review.add_argument("--patch", type=Path, help="Current patch to match against the job record")
     review.add_argument("--requirements", type=Path, help="Required checks chosen by the reviewer")
@@ -73,7 +74,7 @@ def _execute(args, data):
             if not isinstance(requirements, dict):
                 raise ValueError("Expected reviewer requirements object")
         return review_report(report, waveform=args.waveform, basis=basis,
-                             requirements=requirements, patch=data)
+                             requirements=requirements, patch=data, log=args.log)
     if args.action == "judge-patch":
         return check_patch(args.rtl_dir, data, args.allowed)
     if args.action == "check-samples":
@@ -91,8 +92,9 @@ def _print_review(result):
         print(f"指定验收 {result.acceptance.status.value} {result.acceptance.reason}")
     fact = result.facts
     support = result.support
+    label = "日志核对" if support and support.scope.startswith("log_") else "结论依据"
     if support is not None and (fact is None or fact.status != Status.FAIL):
-        print(f"结论依据 {support.status.value} {support.reason}")
+        print(f"{label} {support.status.value} {support.reason}")
     if fact is None:
         if result.acceptance is not None:
             print("报告无单独采样核验")
@@ -103,9 +105,12 @@ def _print_review(result):
     else:
         print(f"波形采样 {fact.status.value} {fact.reason}".rstrip())
     print(f"结构 {result.structure.score}/4")
-    print("未核验：正文、波形来源、根因及修复效果")
+    if support and support.scope.startswith("log_"):
+        print("未核验：正文、文件来源、整场仿真、根因及修复效果")
+    else:
+        print("未核验：正文、波形来源、根因及修复效果")
     if support is not None and fact is not None and fact.status == Status.FAIL:
-        print(f"结论依据 {support.status.value} {support.reason}")
+        print(f"{label} {support.status.value} {support.reason}")
     for row in result.observations[:3]:
         if "observed" in row:
             print(f"实测 [{row['index']}] {row['signal']} @ {row['time_ns']} ns "

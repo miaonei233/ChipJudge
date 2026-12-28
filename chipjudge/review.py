@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from .checks import Result, Status, _validate_sample, _check_samples
 from .claims import KINDS, check_conclusion, period_probe
 from .requirements import binding, evaluate
+from .log_facts import LOG_KINDS, check_log
 
 
 _HINTS = {
@@ -88,6 +89,7 @@ class Review:
     observations: tuple[dict, ...] = ()
     support: Result | None = None
     acceptance: Result | None = None
+    log_evidence: dict | None = None
 
     @property
     def decision(self):
@@ -103,6 +105,7 @@ class Review:
     def as_dict(self):
         return {"scope": "agent_review", "structure": self.structure.as_dict(),
                 **({"acceptance": self.acceptance.as_dict()} if self.acceptance else {}),
+                **({"log_evidence": self.log_evidence} if self.log_evidence else {}),
                 "matched_checks": self.matched_checks,
                 "observations": list(self.observations),
                 "support": self.support.as_dict() if self.support is not None else None,
@@ -110,9 +113,13 @@ class Review:
                 "not_verified": ["prose", "source_identity", "root_cause", "repair_correctness"]}
 
 
-def review_report(report, *, waveform=None, basis=None, requirements=None, patch=None):
+def review_report(report, *, waveform=None, basis=None, requirements=None, patch=None, log=None):
     """Only a caller-supplied waveform authorizes checking the reported samples."""
     structure = score_report(report)
+    claim = _section(report, "conclusion")
+    log_claim = claim.get("kind") in LOG_KINDS
+    if log is not None and not log_claim:
+        raise ValueError("--log requires a structured log claim")
     if patch is not None and requirements is None:
         raise ValueError("Patch binding requires reviewer requirements")
     if requirements is not None:
@@ -138,7 +145,13 @@ def review_report(report, *, waveform=None, basis=None, requirements=None, patch
         if facts.status == Status.PASS:
             matched = len(valid)
     acceptance = None
-    support = check_conclusion(report, records, basis, waveform, bound_job=requirements is not None)
+    log_evidence = None
+    if log_claim:
+        if basis is not None:
+            raise ValueError("A log claim takes --log only, without --basis")
+        support, log_evidence = check_log(claim, log)
+    else:
+        support = check_conclusion(report, records, basis, waveform, bound_job=requirements is not None)
     if requirements is not None:
         acceptance = evaluate(requirements, report, waveform, basis, facts, support)
-    return Review(structure, facts, matched, tuple(records), support, acceptance)
+    return Review(structure, facts, matched, tuple(records), support, acceptance, log_evidence)

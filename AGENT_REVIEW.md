@@ -1,6 +1,28 @@
-# ChipJudge v0.8.1 开发版 · Agent 交付自查
+# ChipJudge v0.8.2 开发版 · Agent 交付自查
 
 适用于芯片查因与修复建议。工程师照常提问，Agent 在自然语言答复之外提供一份简短的 UTF-8 JSON。没有结构化内容时提示未评分。工具不猜自由文本的含义，不评价文笔，也不按模型身份加减分。
+
+## v0.8.2 · 核对一条日志声明
+
+工程师正常提问。Agent 在报告中写出要核对的对象和读数，调用方单独传入这次仿真的日志。无需填写第二份表、指定行号或提供设计规格。从本地源码目录运行以下示例。
+
+```sh
+python -m chipjudge review --report examples/log-report.json --log examples/checker.txt
+```
+
+报告称 response_check 通过，日志第 3 行明确失败，退出 2。把 [示例报告](examples/log-report.json) 的 value 改为 FAIL，并同步修正 claim，退出 0 表示转述属实，检查器本身仍然失败。缺少日志、目标缺失或记录不明确时退出 3。
+
+每次只查一条。conclusion 包含 kind、subject、claim 和下表中的字段。claim 保留自然语言，判决仅使用结构化字段。
+
+| kind | subject | 其他字段 | 能核验的原始记录 |
+|---|---|---|---|
+| log_status | 检查器名 | value 为 PASS 或 FAIL | `FAIL response_check`、`PASS response_check` 或 `CORE path=tb.clk status=FAIL` 等独立记录。对象名区分大小写，按完整名称匹配 |
+| log_summary | TOTAL | total 为正整数，errors 为 0 到 total 的整数 | `TOTAL 76 ERRORS 3`。如另有 `DIFF test=` 明细，数量须一致 |
+| log_applied | 配置名 | value 为字符串 | 显式回执 `CONFIG_APPLIED div=4`。逐字比较，不从参数、请求或默认值推断硬件已生效 |
+
+Python 用 `review_report(report, log=path)`。日志单独核验时看 support.status、support.scope 和 log_evidence。找到明确记录时，log_evidence 含行号、对象、实际值或计数和整份日志的 SHA-256。CLI 审计也保留这些字段，不复制整份原文。调用方应确认日志来源和作业，工具不会打开 evidence.source 所写的路径。日志输入限单作业、普通 UTF-8 文本，最多 256 MiB，每行最多 1 MiB。重复目标、重复 job= 或 RUN 标识等情况会拒判。拼接后缺少作业标识的日志仍可能无法识别。
+
+日志声明可附带独立波形采样。检查结论与波形事实分开显示。请单独执行修复验收，日志核对不能代替 --basis、--requirements 或 --patch。工具不检查整场仿真是否成功，不扫描任意错误关键字，也不能认证日志来源、内容完整性或根因。
 
 ## v0.8.1 · 审核方指定验收要求
 
@@ -92,6 +114,8 @@ python -m chipjudge review --report examples/repair.json --basis examples/repair
 
 
 ## English quick reference
+
+Use --log with one caller-selected, single-run UTF-8 file (256 MiB max, 1 MiB per line). Use log_status for a named PASS or FAIL, log_summary for TOTAL with integer total and errors, or log_applied for an explicit CONFIG_APPLIED receipt. The table above shows the exact formats. Check support.status and log_evidence. A truthful report of a failed checker passes the statement check. The tool cannot authenticate the log or confirm the whole simulation. Run job acceptance separately.
 
 In the v0.8.1 checkout the reviewer can supply --requirements. Pin this file and the command outside the submitting agent. Require acceptance.status to equal PASS. Without this option there is no acceptance decision. The pulse example above exits 2 because the waveform violates a required window omitted from the report.
 

@@ -1,0 +1,20 @@
+{
+  "conclusion": {
+    "kind": "log_status",
+    "subject": "response_check",
+    "value": "PASS",
+    "claim": "响应检查已通过。"
+  },
+  "evidence": {
+    "source": "checker.txt",
+    "observation": "复核响应检查器输出。"
+  },
+  "verification": {
+    "state": "not_run",
+    "detail": "只检查现有日志。"
+  },
+  "follow_up": {
+    "action": "核对响应检查结果。",
+    "criterion": "若报错，保留失败现场。"
+  }
+}

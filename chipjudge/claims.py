@@ -4,6 +4,7 @@ from pathlib import Path
 
 from .checks import Result, Status, check_hashes, _validate_sample
 from .waveform import _checked_path
+from .log_facts import LOG_KINDS
 
 
 def _point(claim, records):
@@ -24,7 +25,7 @@ def _point(claim, records):
 
 
 EXTERNAL = ("period_violation", "root_cause", "repair", "regression_passed")
-KINDS = ("observation", "hypothesis", "proposal", "no_transition", *EXTERNAL)
+KINDS = ("observation", "hypothesis", "proposal", "no_transition", *EXTERNAL, *LOG_KINDS)
 
 
 def period_probe(claim, valid, basis):
