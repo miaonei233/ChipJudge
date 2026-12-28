@@ -25,7 +25,8 @@ def _point(claim, records):
 
 
 EXTERNAL = ("period_violation", "root_cause", "repair", "regression_passed")
-KINDS = ("observation", "hypothesis", "proposal", "no_transition", *EXTERNAL, *LOG_KINDS)
+ACTIVITY = ("no_transition", "transition")
+KINDS = ("observation", "hypothesis", "proposal", *ACTIVITY, *EXTERNAL, *LOG_KINDS)
 
 
 def period_probe(claim, valid, basis):
@@ -55,9 +56,10 @@ def _window(claim, records):
     if not row or "window" not in row or row["signal"] != claim["subject"]:
         return Status.ABSTAIN, "缺少同一信号、同一编号的波形窗口。"
     window = row["window"]
-    if claim["kind"] == "no_transition":
-        if window.get("transition") != "none":
-            return Status.ABSTAIN, "需要 transition=none 的窗口检查。"
+    if claim["kind"] in ACTIVITY:
+        mode = "none" if claim["kind"] == "no_transition" else "any"
+        if window.get("transition") != mode:
+            return Status.ABSTAIN, f"需要 transition={mode} 的窗口检查。"
         return Status(row["status"]), row["reason"] or "仅确认指定窗口无已知跳变。"
     check = row.pop("period_check", None)
     if check is None:
@@ -137,7 +139,7 @@ def check_conclusion(report, records, basis, waveform, *, bound_job=False):
     bound = bool({"sample_index", "value"}.intersection(claim))
     if kind is not None and kind not in KINDS:
         return Result(Status.ABSTAIN, "无法识别结论类型。", "claim")
-    if kind not in EXTERNAL and kind != "no_transition" and not bound and basis is None:
+    if kind not in EXTERNAL and kind not in ACTIVITY and not bound and basis is None:
         return None
     if not isinstance(claim.get("subject"), str) or not claim["subject"].strip():
         return Result(Status.ABSTAIN, "请指定结论对象。", "claim")
@@ -153,7 +155,7 @@ def check_conclusion(report, records, basis, waveform, *, bound_job=False):
             return Result(Status.ABSTAIN, "缺少同类、同一对象的独立 --basis 记录。", "claim")
     if kind == "observation":
         return Result(*_point(claim, records), scope="point_claim")
-    if kind in ("no_transition", "period_violation") and "value" not in claim:
+    if kind in (*ACTIVITY, "period_violation") and "value" not in claim:
         return Result(*_window(claim, records), scope=kind)
     if kind in EXTERNAL and not bound and kind != "period_violation":
         status, reason = _run(kind, report.get("verification"), basis, waveform, bound_job)

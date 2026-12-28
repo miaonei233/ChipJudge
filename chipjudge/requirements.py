@@ -2,7 +2,7 @@
 from hashlib import sha256
 
 from .checks import Result, Status, check_samples, _validate_sample
-from .claims import EXTERNAL, waveform_binding
+from .claims import ACTIVITY, EXTERNAL, waveform_binding
 from .coverage import check_coverage
 
 
@@ -24,7 +24,7 @@ def _target(req, report, support):
     kind = req["kind"]
     if not isinstance(claim.get("claim"), str) or not claim["claim"].strip() or support is None:
         return unresolved("缺少明确结论或可核验的采样引用。")
-    if kind in ("observation", "no_transition"):
+    if kind in ("observation", *ACTIVITY):
         # Match the point or window itself. A passing sample elsewhere is irrelevant.
         required = req.get("samples")
         evidence = report.get("evidence")
@@ -47,7 +47,7 @@ def binding(req, report, basis, patch, waveform):
     claim = report.get("conclusion")
     kind = req.get("kind")
     subject = req.get("subject")
-    if (kind not in ("observation", "no_transition", *EXTERNAL)
+    if (kind not in ("observation", *ACTIVITY, *EXTERNAL)
             or not isinstance(subject, str) or not subject.strip()):
         return unresolved("请指定可核验的结论类型和对象。")
     if not isinstance(claim, dict) or claim.get("kind") != kind or claim.get("subject") != subject:

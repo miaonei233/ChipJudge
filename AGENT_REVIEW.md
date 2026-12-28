@@ -1,6 +1,21 @@
-# ChipJudge v0.8.2 开发版 · Agent 交付自查
+# ChipJudge v0.8.3 开发版 · Agent 交付自查
 
 适用于芯片查因与修复建议。工程师照常提问，Agent 在自然语言答复之外提供一份简短的 UTF-8 JSON。没有结构化内容时提示未评分。工具不猜自由文本的含义，不评价文笔，也不按模型身份加减分。
+
+## v0.8.3 · 指定检查某路时钟有没有跳变
+
+只在明确要核对某路时钟是否跳变时启用。流程维护者指定检查器名、本次日志和对应波形。Agent 从同一条记录读取信号与窗口，照常交报告。工程师无需另填验收表。示例可从源码根目录直接运行。
+
+```sh
+python -m chipjudge review --clock-check CORE --log examples/clock.txt --waveform examples/pulse.vcd --report examples/clock-report.json
+```
+
+日志的检查状态是 FAIL，不能据此认定没有跳变。示例报告声称没有跳变时，工具给出实际反例，退出 2。把报告中的 kind 改为 transition、样本的 transition 改为 any，并同步修正文案后，核对通过，退出 0。只交报错记录、换对象、缩短窗口、缺波形、无法唯一确认路径或日志记录时，返回 ABSTAIN，退出 3。
+
+- 支持 [示例格式](examples/clock.txt) 的单作业 clock_check 摘要。首行明确单位 ns，目标行按示例顺序提供完整层级、整数窗口、状态。中间的 period、tolerance、high、low 四项可以整组省略，不据此判断频率或占空比。
+- Agent 提交一条窗口记录和对应结论，见 [示例报告](examples/clock-report.json)。工具独立读取日志，按完整路径精确匹配。取起点更新后的电平为初值，只统计起止之间已知的 0→1 或 1→0。X/Z 两侧不连成一次跳变。存在未知区间且没看到确定跳变时拒判。
+- Python 用 `review_report(report, clock_check="CORE", log=log, waveform=wave)`。核对结果看 `decision`，JSON 看 `acceptance`。日志行号、摘要、对象和原始窗口在 `log_evidence`。这项检查单独执行，不与 `--requirements`、`--basis`、`--patch` 混用。
+- 结果只适用于指定窗口的跳变声明。波形与日志是否同一次运行由调用方确认。工具不判断自由文本、停钟根因、频率达标或修复效果。未指定 `--clock-check` 时保留原有单项核对方式。
 
 ## v0.8.2 · 核对一条日志声明
 

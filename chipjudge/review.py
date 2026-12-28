@@ -2,9 +2,9 @@
 from dataclasses import dataclass, replace
 
 from .checks import Result, Status, _validate_sample, _check_samples
-from .claims import KINDS, check_conclusion, period_probe
-from .requirements import binding, evaluate
-from .log_facts import LOG_KINDS, check_log
+from .claims import ACTIVITY, KINDS, check_conclusion, period_probe
+from .requirements import binding, evaluate, unresolved
+from .log_facts import LOG_KINDS, check_log, clock_target
 
 
 _HINTS = {
@@ -113,9 +113,47 @@ class Review:
                 "not_verified": ["prose", "source_identity", "root_cause", "repair_correctness"]}
 
 
-def review_report(report, *, waveform=None, basis=None, requirements=None, patch=None, log=None):
+def _clock_review(report, structure, log, name, waveform):
+    """The checker owns the signal and interval. The Agent supplies only its assertion."""
+    try:
+        target = clock_target(log, name)
+    except (OSError, TypeError, ValueError) as exc:
+        return Review(structure, None, acceptance=unresolved(str(exc)))
+
+    def missing(reason):
+        return Review(structure, None, acceptance=unresolved(reason), log_evidence=target)
+
+    claim = _section(report, "conclusion")
+    kind = claim.get("kind")
+    if (kind not in ACTIVITY or claim.get("subject") != target["signal"] or not _text(claim, "claim")
+            or set(claim) != {"kind", "subject", "sample_index", "claim"}
+            or type(claim["sample_index"]) is not int or claim["sample_index"] != 0):
+        return missing(f"需要核对 {target['signal']} 是否跳变，单报检查器状态不足。")
+    item = {key: target[key] for key in ("signal", "start_ns", "end_ns")}
+    item["transition"] = "none" if kind == "no_transition" else "any"
+    samples = _section(report, "evidence").get("samples")
+    if not _samples_ok(samples) or samples != [item]:
+        return missing(f"请仅提交 {item['signal']} 在 [{item['start_ns']}, {item['end_ns']}) ns "
+                       f"的 transition={item['transition']} 检查。")
+    if waveform is None:
+        return missing(f"缺少 {item['signal']} 的波形，请通过 --waveform 提供本次 VCD 或 FST。")
+    records = []
+    facts = _check_samples(waveform, [item], isolate=True, observations=records, exact=True)
+    facts = replace(facts, scope="waveform_observations")
+    verdict = (check_conclusion(report, records, None, waveform) if records
+               else unresolved(facts.reason))
+    return Review(structure, facts, 1 if facts.status == Status.PASS else None, tuple(records),
+                  acceptance=verdict, log_evidence=target)
+
+
+def review_report(report, *, waveform=None, basis=None, requirements=None, patch=None, log=None,
+                  clock_check=None):
     """Only a caller-supplied waveform authorizes checking the reported samples."""
     structure = score_report(report)
+    if clock_check is not None:
+        if any(x is not None for x in (basis, requirements, patch)):
+            return Review(structure, None, acceptance=unresolved("时钟跳变核验请与其他指定验收分开执行。"))
+        return _clock_review(report, structure, log, clock_check, waveform)
     claim = _section(report, "conclusion")
     log_claim = claim.get("kind") in LOG_KINDS
     if log is not None and not log_claim:

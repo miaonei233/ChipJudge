@@ -1,0 +1,2 @@
+job=demo scope=system clock_check summary, time unit ns
+CORE path=tb.pulse window=[90,130) status=FAIL

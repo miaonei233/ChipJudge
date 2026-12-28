@@ -77,7 +77,8 @@ if __name__ == "__main__":
                 if key in item:
                     item[key] = Decimal(item[key])
         result = _check_samples(job["path"], job["samples"], isolate=False,
-                                observations=records, period_probe=job.get("period_probe"))
+                                observations=records, period_probe=job.get("period_probe"),
+                                exact=job.get("exact", False))
     else:
         result = _check_coverage(job["path"], job["config"], job["hits"], isolate=False)
     reply = [result.status.value, result.reason, result.counts, result.uncertain_counts]

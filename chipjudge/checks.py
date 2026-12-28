@@ -203,7 +203,7 @@ def _window(wave, path, item) -> Result:
                     verdict = Result(Status.FAIL, f"{where}: at {t} ns expected {expected}, observed {v}")
             elif previous is not None and previous != v:
                 if item["transition"] == "any":
-                    verdict = Result(Status.PASS)
+                    verdict = Result(Status.PASS, f"{where}: {previous}->{v} at {t} ns")
                 else:
                     verdict = Result(Status.FAIL, f"{where}: {previous}->{v} at {t} ns")
             previous = v
@@ -225,15 +225,20 @@ def check_samples(waveform, samples) -> Result:
     return replace(_check_samples(waveform, samples, isolate=True), scope="waveform_observations")
 
 
-def _check_samples(waveform, samples, *, isolate, observations=None, period_probe=None) -> Result:
+def _check_samples(waveform, samples, *, isolate, observations=None, period_probe=None, exact=False) -> Result:
     try:
         if not isinstance(samples, list) or not samples:
             raise ValueError("Expected a nonempty sample list")
         for i, item in enumerate(samples):
             _validate_sample(item, i)
+        if waveform is None:
+            raise ValueError("请通过 --waveform 提供本次 VCD 或 FST 波形。")
+        if exact and not Path(waveform).is_file():
+            raise ValueError(f"找不到波形文件 {Path(waveform).name}，请核对 --waveform 路径。")
         if isolate and Path(waveform).suffix.lower() == ".fst":
             from ._fst_worker import run_fst
-            return run_fst(waveform, samples=samples, observations=observations, period_probe=period_probe)
+            return run_fst(waveform, samples=samples, observations=observations, period_probe=period_probe,
+                           exact=exact)
         missing = ""
         with open_waveform(waveform, vcd_signals=(item["signal"] for item in samples)) as wave:
             bounds = wave.time_bounds_ns()
@@ -242,6 +247,8 @@ def _check_samples(waveform, samples, *, isolate, observations=None, period_prob
             for index, item in enumerate(samples):
                 signal = item["signal"]
                 matches = wave.resolve_signal(signal)
+                if exact and matches != [signal]:
+                    return Result(Status.ABSTAIN, f"波形缺少唯一完整路径 {signal}，请核对导出范围或信号层级。")
                 if len(matches) != 1:
                     missing = f"{signal}: missing or ambiguous signal"
                     continue
@@ -260,7 +267,8 @@ def _check_samples(waveform, samples, *, isolate, observations=None, period_prob
                             observations[-1]["period_check"] = [check.status.value, check.reason]
                     if result.status == Status.FAIL:
                         return result
-                    missing = result.reason or missing
+                    if result.status == Status.ABSTAIN:
+                        missing = result.reason or missing
                     continue
                 t, phase = item["time_ns"], item["phase"]
                 where = f"{signal} at {t} ns ({phase})"

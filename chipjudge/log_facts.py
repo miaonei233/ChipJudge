@@ -72,6 +72,24 @@ def _record(line, kind, name):
     return None
 
 
+def _clock_record(line, name):
+    # This adapter accepts only the clock_check summary format, never free text.
+    parts = line.split()
+    if not parts:
+        return None
+    if parts[0] != name:
+        if parts[0] in ("PASS", "FAIL", "SKIP") and parts[1:2] == [name]:
+            raise ValueError("时钟检查记录不完整或存在冲突。")
+        return None
+    match = re.fullmatch(
+        r"path=([a-zA-Z_][\w$]*(?:\.[a-zA-Z_][\w$]*)+) window=\[([0-9]{1,15}),([0-9]{1,15})\)"
+        r"(?: period=[0-9]+ tolerance=[0-9]+ high=[0-9]+ low=[0-9]+)? status=(PASS|FAIL)",
+        " ".join(parts[1:]), re.ASCII)
+    if not match or int(match[2]) >= int(match[3]):
+        raise ValueError(f"{name} 需要唯一完整的时钟路径、有效窗口及检查状态。")
+    return dict(signal=match[1], start_ns=int(match[2]), end_ns=int(match[3]), status=match[4])
+
+
 def _scan(path, kind, name):
     if path.is_symlink() or not path.is_file() or path.stat().st_size > _MAX_BYTES:
         raise ValueError("需要不超过 256 MiB 的普通日志文件。")
@@ -85,6 +103,13 @@ def _scan(path, kind, name):
                 raise ValueError("日志超出读取限制或含二进制内容。")
             digest.update(raw)
             line = raw.decode("utf-8-sig" if number == 1 else "utf-8").strip()
+            if kind == "clock":
+                if number == 1:
+                    if not re.fullmatch(r"job=\S+ scope=\S+ clock_check summary, time unit ns", line):
+                        raise ValueError("需要单作业 clock_check 摘要，时间单位须为 ns。")
+                    continue
+                if line.startswith(("job=", "RUN ", "RUN\t")) or "time unit" in line:
+                    raise ValueError("时钟摘要中出现额外作业或时间单位。")
             jobs += line.startswith("job=")
             runs += line.startswith(("RUN ", "RUN\t"))
             if jobs > 1 or runs > 1:
@@ -93,7 +118,7 @@ def _scan(path, kind, name):
                 diffs += 1
                 if hit:
                     raise ValueError("汇总后还有差异记录。")
-            value = _record(line, kind, name)
+            value = _clock_record(line, name) if kind == "clock" else _record(line, kind, name)
             if value is not None:
                 if hit:
                     raise ValueError(f"第 {hit[0]}、{number} 行存在重复或冲突的记录。")
@@ -103,6 +128,16 @@ def _scan(path, kind, name):
     if diffs and diffs != hit[1][1]:
         raise ValueError("DIFF 明细数量与错误汇总不一致。")
     return hit[0], hit[1], digest.hexdigest()
+
+
+def clock_target(log, name):
+    if not isinstance(name, str) or not re.fullmatch(_NAME, name):
+        raise ValueError("请由调用方指定时钟检查器名。")
+    if log is None:
+        raise ValueError("请通过 --log 提供本次时钟检查摘要。")
+    line, window, digest = _scan(Path(log), "clock", name)
+    status = window.pop("status")
+    return dict(subject=name, line=line, sha256=digest, value=status, **window)
 
 
 def check_log(claim, log):

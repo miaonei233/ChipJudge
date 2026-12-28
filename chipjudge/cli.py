@@ -41,6 +41,7 @@ def _arguments(argv):
     review.add_argument("--report", required=True, type=Path, help="Agent JSON file or - for UTF-8 stdin")
     review.add_argument("--waveform", type=Path, help="Check evidence.samples against this VCD or FST")
     review.add_argument("--log", type=Path, help="Check a structured claim against a single UTF-8 run log")
+    review.add_argument("--clock-check", help="Require clock activity evidence for this checker in --log")
     review.add_argument("--basis", type=Path, help="Independent reviewer specification or run record")
     review.add_argument("--patch", type=Path, help="Current patch to match against the job record")
     review.add_argument("--requirements", type=Path, help="Required checks chosen by the reviewer")
@@ -74,7 +75,7 @@ def _execute(args, data):
             if not isinstance(requirements, dict):
                 raise ValueError("Expected reviewer requirements object")
         return review_report(report, waveform=args.waveform, basis=basis,
-                             requirements=requirements, patch=data, log=args.log)
+                             requirements=requirements, patch=data, log=args.log, clock_check=args.clock_check)
     if args.action == "judge-patch":
         return check_patch(args.rtl_dir, data, args.allowed)
     if args.action == "check-samples":
