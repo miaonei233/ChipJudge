@@ -4,6 +4,8 @@ from hashlib import sha256
 from .checks import Result, Status, check_samples, _validate_sample
 from .claims import ACTIVITY, EXTERNAL, waveform_binding
 from .coverage import check_coverage
+from .protocol import check_protocol
+from .log_facts import LOG_KINDS
 
 
 def unresolved(reason):
@@ -39,23 +41,40 @@ def _target(req, report, support):
 JOBS = ("repair", "regression_passed", "root_cause")
 
 
-def binding(req, report, basis, patch, waveform):
+def binding(req, report, basis, patch, waveform, *, rtl_dir=None, allowed=None):
     """A summary from a different job cannot be used for or against the submitted fix."""
-    fields = {"samples", "coverage", "kind", "subject", "run_id", "checkers"}
+    fields = {"samples", "coverage", "protocol", "kind", "subject", "run_id", "checkers", "allowed", "signature"}
     if not isinstance(req, dict) or not req or set(req) - fields:
         return unresolved("审核要求为空或包含未知字段。")
+    if "allowed" in req:
+        req_allowed = req["allowed"]
+        if (not isinstance(req_allowed, list) or not req_allowed
+                or any(not isinstance(s, str) or not s.strip() for s in req_allowed)):
+            return unresolved("allowed 须为非空 RTL 文件路径列表。")
     claim = report.get("conclusion")
     kind = req.get("kind")
     subject = req.get("subject")
-    if (kind not in ("observation", *ACTIVITY, *EXTERNAL)
+    if (kind not in ("observation", *ACTIVITY, *EXTERNAL, *LOG_KINDS)
             or not isinstance(subject, str) or not subject.strip()):
         return unresolved("请指定可核验的结论类型和对象。")
     if not isinstance(claim, dict) or claim.get("kind") != kind or claim.get("subject") != subject:
         return unresolved(f"要求 {kind} / {subject}，本报告未交付对应结论。")
     if kind not in JOBS:
-        if patch is not None or "run_id" in req or "checkers" in req:
+        if (patch is not None or rtl_dir is not None or allowed is not None
+                or {"allowed", "run_id", "checkers"} & req.keys()):
             return unresolved("作业和补丁要求只用于修复、回归或根因对照。")
         return None
+    if (rtl_dir is not None or allowed is not None or "allowed" in req) and patch is None:
+        return unresolved("指定 --rtl-dir 或 --allowed 时必须同时提供 --patch。")
+    if "allowed" in req and allowed is not None and (
+        not isinstance(allowed, (list, tuple, set)) or any(name not in req_allowed for name in allowed)
+    ):
+        return unresolved("--allowed 不能扩大审核要求中的 RTL 文件范围。")
+    effective_allowed = allowed if allowed is not None else req.get("allowed")
+    if rtl_dir is not None and not effective_allowed:
+        return unresolved("指定 --rtl-dir 时必须通过 --allowed 或要求文件中的 allowed 指定允许修改的 RTL 文件。")
+    if rtl_dir is None and (allowed is not None or "allowed" in req) and patch is not None:
+        return unresolved("指定 allowed 时必须同时通过 --rtl-dir 提供原始 RTL 目录。")
     job = req.get("run_id")
     verification = report.get("verification")
     if (not isinstance(job, str) or not job.strip() or not isinstance(basis, dict)
@@ -91,7 +110,7 @@ def _checkers(names, basis):
     return None
 
 
-def evaluate(req, report, waveform, basis, facts, support):
+def evaluate(req, report, waveform, basis, facts, support, *, patch_policy=None):
     checks = []
     if "samples" in req:
         required = req["samples"]
@@ -112,6 +131,8 @@ def evaluate(req, report, waveform, basis, facts, support):
         if isinstance(cfg, dict) and cfg.get("checkers") and req.get("kind") in JOBS:
             hits = basis.get("hits")
         checks.append(check_coverage(waveform, cfg, hits))
+    if "protocol" in req:
+        checks.append(check_protocol(waveform, req["protocol"]))
     if "checkers" in req:
         checks.append(_checkers(req["checkers"], basis))
-    return combine([*checks, facts, _target(req, report, support), support])
+    return combine([*checks, patch_policy, facts, _target(req, report, support), support])

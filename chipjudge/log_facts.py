@@ -82,7 +82,7 @@ def _clock_record(line, name):
             raise ValueError("时钟检查记录不完整或存在冲突。")
         return None
     match = re.fullmatch(
-        r"path=([a-zA-Z_][\w$]*(?:\.[a-zA-Z_][\w$]*)+) window=\[([0-9]{1,15}),([0-9]{1,15})\)"
+        r"path=([a-zA-Z_][\w$]*(?:\[-?\d+\])*(?:\.[a-zA-Z_][\w$]*(?:\[-?\d+\])*)+) window=\[([0-9]{1,15}),([0-9]{1,15})\)"
         r"(?: period=[0-9]+ tolerance=[0-9]+ high=[0-9]+ low=[0-9]+)? status=(PASS|FAIL)",
         " ".join(parts[1:]), re.ASCII)
     if not match or int(match[2]) >= int(match[3]):

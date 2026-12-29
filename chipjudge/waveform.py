@@ -13,6 +13,22 @@ from threading import RLock
 from typing import Any
 
 MAX_WAVE_BYTES = 200_000_000
+MAX_WAVE_BYTES_HARD = 2_000_000_000
+
+
+def _max_wave_bytes() -> int:
+    raw = os.environ.get("CHIPJUDGE_MAX_WAVE_BYTES")
+    if raw is None or not raw.strip():
+        return MAX_WAVE_BYTES
+    text = raw.strip()
+    if not text.isascii() or not text.isdigit():
+        raise ValueError(f"Invalid CHIPJUDGE_MAX_WAVE_BYTES: {raw!r}")
+    limit = int(text)
+    if not 1 <= limit <= MAX_WAVE_BYTES_HARD:
+        raise ValueError(
+            f"CHIPJUDGE_MAX_WAVE_BYTES must be between 1 and {MAX_WAVE_BYTES_HARD}, got {limit}"
+        )
+    return limit
 
 
 def _checked_path(path: str | Path) -> Path:
@@ -20,8 +36,12 @@ def _checked_path(path: str | Path) -> Path:
     if not source.is_file():
         raise FileNotFoundError(source)
     size = source.stat().st_size
-    if size > MAX_WAVE_BYTES:
-        raise ValueError(f"{source.name}: {size} bytes exceeds limit {MAX_WAVE_BYTES}")
+    limit = _max_wave_bytes()
+    if size > limit:
+        raise ValueError(
+            f"{source.name}: {size} bytes exceeds limit {limit} "
+            "(convert to .fst or slice window; see docs/LARGE_WAVEFORMS.md)"
+        )
     return source
 
 
@@ -42,7 +62,8 @@ _NS_SCALE: dict[str, Decimal] = {
     "ps": Decimal("0.001"),
     "fs": Decimal("0.000001"),
 }
-_SLICE_SUFFIX_RE = re.compile(r"\s*\[\d+(?::\d+)?\]$")
+_SLICE_SUFFIX_RE = re.compile(r"\s*\[-?\d+:-?\d+\]$")
+_BIT_INDEX_SPACE_RE = re.compile(r"\s+(\[-?\d+\])$")
 _REAL_VALUE_RE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?", re.IGNORECASE)
 def has_pylibfst() -> bool:
     """Return True if native compressed FST reading via ``pylibfst`` is available."""
@@ -56,7 +77,8 @@ def _to_decimal_ns(time_ns: int | float | Decimal) -> Decimal:
 
 
 def _canonical_path(path: str) -> str:
-    return _SLICE_SUFFIX_RE.sub("", path.strip()).strip()
+    cleaned = _SLICE_SUFFIX_RE.sub("", path.strip()).strip()
+    return _BIT_INDEX_SPACE_RE.sub(r"\1", cleaned)
 
 
 class WaveformBackend(ABC):
@@ -100,7 +122,7 @@ class WaveformBackend(ABC):
     def visit_changes(self, path, start, end, observe):
         """Visit updates strictly inside (start, end) until observe returns false."""
 
-    def visit_clock(self, clock, paths, observe):
+    def visit_clock(self, clock, paths, observe, *, allow_multibit=False, emit_time=False):
         """Visit clock updates with the inputs held just before a potential rising edge."""
         raise NotImplementedError
 
@@ -199,11 +221,6 @@ class _VcdTimeline:
         return "".join(b if m == "0" else "xz"[int(b)] for b, m in zip(bits, mask))
 
 
-def _vcd_path(path: str) -> str:
-    # A packed vector's range is metadata; a separately dumped bit needs its index.
-    return re.sub(r"\s*\[-?\d+:-?\d+\]$", "", path.strip())
-
-
 class VcdWaveformBackend(WaveformBackend):
     """Zero-dependency VCD waveform backend with O(log N) binary-search time queries."""
 
@@ -248,7 +265,7 @@ class VcdWaveformBackend(WaveformBackend):
                 elif fields[0] == "$var" and len(fields) >= 5:
                     width = int(fields[2])
                     ident = fields[3]
-                    name = _vcd_path("".join(fields[4:-1]) if fields[-1] == "$end" else fields[4])
+                    name = _canonical_path("".join(fields[4:-1]) if fields[-1] == "$end" else fields[4])
                     full = ".".join([*scopes, name]) if scopes else name
                     if full in self._path_to_id and self._path_to_id[full] != (ident, width):
                         raise ValueError(f"Ambiguous VCD signal: {full}")
@@ -270,28 +287,41 @@ class VcdWaveformBackend(WaveformBackend):
             timelines.update((ident, _VcdTimeline(id_widths[ident])) for ident in ids)
             del ids
             self._dump_activity = []
+            dump_append = self._dump_activity.append
+            timelines_get = timelines.get
+            valid_bits = _VCD_BITS.fullmatch
+            valid_real = _REAL_VALUE_RE.fullmatch
+            to_ns = self._to_ns
             tick: int | Decimal = 0
             for raw in handle:
                 line = raw.strip()
-                if line.startswith(("$dumpoff", "$dumpon")):
-                    self._dump_activity.append((self._to_ns(tick), line.startswith("$dumpon")))
-                if not line or line[0] == "$":
+                if not line:
                     continue
-                if line[0] == "#":
+                ch = line[0]
+                if ch == "$":
+                    if self._start_ns is None and line.startswith("$dumpvars"):
+                        # An explicit dump before the first timestamp establishes tick zero.
+                        self._start_ns = to_ns(0)
+                    elif line.startswith("$dumpoff"):
+                        dump_append((to_ns(tick), False))
+                    elif line.startswith("$dumpon"):
+                        dump_append((to_ns(tick), True))
+                    continue
+                if ch == "#":
                     stamp = line[1:]
                     # Decimal also handles nonstandard fractions and very long stamps
                     # beyond Python's decimal-to-int conversion limit.
                     previous = tick
                     tick = int(stamp) if len(stamp) <= 20 and stamp.isdecimal() else Decimal(stamp)
-                    if tick < previous or isinstance(tick, Decimal) and not tick.is_finite():
+                    if tick < previous or (isinstance(tick, Decimal) and not tick.is_finite()):
                         raise ValueError(f"Invalid VCD timestamp: {stamp}")
                     if self._start_ns is None:
-                        self._start_ns = self._to_ns(tick)
-                elif line[0] in "01xXzZ":
-                    timeline = timelines.get(line[1:].strip())
+                        self._start_ns = to_ns(tick)
+                elif ch in "01xXzZ":
+                    timeline = timelines_get(line[1:].strip())
                     if timeline is not None:
-                        timeline.append(tick, line[0].lower())
-                elif line[0] in "rRbB":
+                        timeline.append(tick, ch.lower())
+                elif ch in "rRbB":
                     parts = line[1:].split()
                     if len(parts) != 2:
                         continue
@@ -299,20 +329,20 @@ class VcdWaveformBackend(WaveformBackend):
                     if ident not in id_widths:
                         continue
                     # Skipping storage must not turn a corrupt declared vector into a pass.
-                    if line[0] in "bB" and not _VCD_BITS.fullmatch(bits):
+                    if ch in "bB" and not valid_bits(bits):
                         raise ValueError(f"Invalid VCD bits: {bits.lower()}")
-                    timeline = timelines.get(ident)
+                    timeline = timelines_get(ident)
                     if timeline is None:
                         continue
                     value = bits.lower()
-                    if line[0] in "rR":
-                        if _REAL_VALUE_RE.fullmatch(value):
+                    if ch in "rR":
+                        if valid_real(value):
                             timeline.append(tick, "r" + value)
                     else:
                         pad = value[0] if value[0] in "xz" else "0"
                         timeline.append(tick, value.rjust(timeline.width, pad))
             if self._start_ns is not None:
-                self._end_ns = self._to_ns(tick)
+                self._end_ns = to_ns(tick)
 
     def _to_ns(self, tick: int | Decimal) -> Decimal:
         return self._clock.multiply(self._unit_ns, tick)
@@ -329,11 +359,11 @@ class VcdWaveformBackend(WaveformBackend):
         return sorted(self._path_to_id.keys())
 
     def signal_alias_key(self, path: str) -> Any:
-        entry = self._path_to_id.get(_vcd_path(path))
-        return entry[0] if entry is not None else _vcd_path(path)
+        entry = self._path_to_id.get(_canonical_path(path))
+        return entry[0] if entry is not None else _canonical_path(path)
 
     def value_at(self, path: str, time_ns: int | float | Decimal, *, before: bool = False) -> str | None:
-        entry = self._path_to_id.get(_vcd_path(path))
+        entry = self._path_to_id.get(_canonical_path(path))
         if entry is None:
             return None
         ident, _width = entry
@@ -371,13 +401,38 @@ class VcdWaveformBackend(WaveformBackend):
             if start < t < end and not observe(t, v):
                 break
 
-    def visit_clock(self, clock, paths, observe):
-        for t, level in self._changes(clock, *self.time_bounds_ns()):
-            values = {k: self.value_at(p, t, before=True) for k, p in paths.items()} if level == "1" else {}
-            observe(level, values)
+    def visit_clock(self, clock, paths, observe, *, allow_multibit=False, emit_time=False):
+        bounds = self.time_bounds_ns()
+        if bounds is None:
+            return
+        start, end = bounds
+        initial = self.value_at(clock, start, before=True)
+        if initial is not None:
+            init_vals = ({"reset": self.value_at(paths["reset"], start, before=True)}
+                         if initial != "0" and "reset" in paths else {})
+            if initial == "1" and (allow_multibit or emit_time):
+                init_vals = {k: self.value_at(p, start, before=True) for k, p in paths.items()}
+            if emit_time:
+                observe(start, initial, init_vals)
+            else:
+                observe(initial, init_vals)
+        for t, level in self._changes(clock, start, end):
+            if level == "1":
+                values = {k: self.value_at(p, t, before=True) for k, p in paths.items()}
+            elif level != "0" and "reset" in paths:
+                rst = self.value_at(paths["reset"], t, before=True)
+                if rst is None and t == start:
+                    rst = self.value_at(paths["reset"], t, before=False)
+                values = {"reset": rst}
+            else:
+                values = {}
+            if emit_time:
+                observe(t, level, values)
+            else:
+                observe(level, values)
 
     def _changes(self, path, s, e):
-        entry = self._path_to_id.get(_vcd_path(path))
+        entry = self._path_to_id.get(_canonical_path(path))
         if entry is None:
             return
         ident, _width = entry
@@ -554,11 +609,14 @@ class FstWaveformBackend(WaveformBackend):
             raise ValueError(f"FST callback failed: {error}") from error
         return not stopped
 
-    def visit_clock(self, clock, paths, observe):
+    def visit_clock(self, clock, paths, observe, *, allow_multibit=False, emit_time=False):
         clk = self._path_to_handle[clock]
         roles = {key: self._path_to_handle[name] for key, name in paths.items()}
         names = {self._path_to_handle[name]: name for name in (clock, *paths.values())}
-        if any(self._widths.get(h) != 1 or h in self._real_handles for h in names):
+        if allow_multibit:
+            if self._widths.get(clk) != 1 or self._real_handles.intersection(names):
+                raise ValueError("Expected a single-bit clock and digital signals")
+        elif any(self._widths.get(h) != 1 or h in self._real_handles for h in names):
             raise ValueError("Coverage requires single-bit signals")
         # Constant handles may have no callbacks. Read each initial value just once.
         start, _ = self.time_bounds_ns()
@@ -569,8 +627,17 @@ class FstWaveformBackend(WaveformBackend):
         def flush():
             if clk in pending:
                 level = pending[clk]
-                values = {k: held.get(h) for k, h in roles.items()} if level == "1" else {}
-                observe(level, values)
+                if level == "1":
+                    values = {k: held.get(h) for k, h in roles.items()}
+                elif level != "0" and "reset" in roles:
+                    rst_h = roles["reset"]
+                    values = {"reset": held.get(rst_h, pending.get(rst_h))}
+                else:
+                    values = {}
+                if emit_time:
+                    observe(self._to_ns(tick), level, values)
+                else:
+                    observe(level, values)
             held.update(pending)
             pending.clear()
 
@@ -582,7 +649,8 @@ class FstWaveformBackend(WaveformBackend):
                 flush()
                 tick = t
             # Do not expose any update at this tick to the pre-edge sample.
-            pending[h] = chr(ptr[0]).lower()
+            pending[h] = (pylibfst.ffi.string(ptr).decode("ascii").lower()
+                          if allow_multibit else chr(ptr[0]).lower())
             return True
 
         self._iterate(names, update)

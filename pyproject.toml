@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chipjudge"
-version = "0.8.3.dev0"
+version = "0.9.5.dev0"
 description = "Offline agent report scoring, waveform verification, RTL patch and coverage checks."
 readme = "README.md"
 license = "MIT"
@@ -56,3 +56,6 @@ chipjudge = "chipjudge.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["chipjudge*"]
+
+[tool.setuptools.package-data]
+chipjudge = ["schemas/*.json"]

@@ -96,6 +96,22 @@ def _scan(wave, signals, cfg):
 
     def observe(level, values):
         nonlocal previous
+        # An initial high or repeated high is not a possible rising edge.
+        if level == "1" and previous in (None, "1"):
+            previous = level
+            return
+        if level != "0" and "reset" in paths:
+            rst_val = values.get("reset")
+            if rst_val not in (None, "0", "1", "x", "z"):
+                raise ValueError("reset must be one bit")
+            rst_bool = {"0": False, "1": True}.get(rst_val)
+            if rst_bool is None:
+                unknown.update(EVENTS)
+                previous = level
+                return
+            if rst_bool == cfg["reset"]["active"]:
+                previous = level
+                return
         rising = previous == "0" and level == "1"
         if level not in ("0", "1") or (previous not in ("0", "1", None) and level == "1"):
             unknown.update(EVENTS)
@@ -107,12 +123,6 @@ def _scan(wave, signals, cfg):
             if value not in (None, "0", "1", "x", "z"):
                 raise ValueError(f"{key} must be one bit")
             sample[key] = {"0": False, "1": True}.get(value)
-        if "reset" in paths:
-            if sample["reset"] is None:
-                unknown.update(EVENTS)
-                return
-            if sample["reset"] == cfg["reset"]["active"]:
-                return
         counts["cycles"] += 1
         for key, event in _events(sample).items():
             if event is None:

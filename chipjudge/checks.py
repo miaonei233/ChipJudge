@@ -131,31 +131,42 @@ def _timing(wave, path, item, start, end, where):
     measured = set()
     level = wave.value_at(path, start)
     edge = rise = None
+    known_since = start
     missing = "" if level in ("0", "1") else f"unknown level at {start} ns"
     failure = ""
 
-    def measure(key, a, b):
-        nonlocal failure, missing
+    def measure(key, a, b, *, clipped=False):
+        nonlocal failure
         if key not in targets:
             return
         lo, hi = limits[key]
-        duration = precision.subtract(b, a if a is not None else start)
-        if a is None or b == end:
-            # A clipped segment cannot count as a full cycle, or hide a stopped clock.
-            if duration > hi and not missing:
-                missing = f"truncated {key} exceeds {hi} ns"
+        origin = a if a is not None else known_since
+        duration = precision.subtract(b, origin)
+        if a is None or clipped:
+            # A known portion alone can exceed the upper bound. Never span X/Z.
+            if duration > hi and not failure:
+                failure = (f"{where}: truncated {key} from {origin} to {b} ns, "
+                           f"observed {duration} ns, exceeds {hi} ns")
         elif not lo <= duration <= hi:
             failure = (f"{where}: {key} from {a} to {b} ns, observed {duration} ns, "
                        f"expected {targets[key]} +/- {tol} ns")
         else:
             measured.add(key)
 
+    def finish_segment(t):
+        if level in ("0", "1"):
+            measure("period_ns", rise, t, clipped=True)
+            measure("high_ns" if level == "1" else "low_ns", edge, t, clipped=True)
+
     def observe(t, v):
-        nonlocal level, edge, rise, missing
+        nonlocal level, edge, rise, missing, known_since
         if v not in ("0", "1"):
+            finish_segment(t)
             missing = missing or f"unknown level at {t} ns ({v})"
             edge = rise = None
-        elif level in ("0", "1") and level != v:
+        elif level not in ("0", "1"):
+            known_since = t
+        elif level != v:
             measure("high_ns" if level == "1" else "low_ns", edge, t)
             if v == "1" and not failure:
                 measure("period_ns", rise, t)
@@ -167,9 +178,9 @@ def _timing(wave, path, item, start, end, where):
     wave.visit_changes(path, start, end, observe)
     if failure:
         return Result(Status.FAIL, failure)
-    measure("period_ns", rise, end)
-    if level in ("0", "1"):
-        measure("high_ns" if level == "1" else "low_ns", edge, end)
+    finish_segment(end)
+    if failure:
+        return Result(Status.FAIL, failure)
     if missing:
         return Result(Status.ABSTAIN, f"{where}: {missing}")
     for key in targets:
@@ -248,7 +259,8 @@ def _check_samples(waveform, samples, *, isolate, observations=None, period_prob
                 signal = item["signal"]
                 matches = wave.resolve_signal(signal)
                 if exact and matches != [signal]:
-                    return Result(Status.ABSTAIN, f"波形缺少唯一完整路径 {signal}，请核对导出范围或信号层级。")
+                    missing = f"波形缺少唯一完整路径 {signal}，请核对导出范围或信号层级。"
+                    continue
                 if len(matches) != 1:
                     missing = f"{signal}: missing or ambiguous signal"
                     continue

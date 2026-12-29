@@ -1,9 +1,10 @@
 """Score the structure of an agent handoff, without grading its prose."""
 from dataclasses import dataclass, replace
 
-from .checks import Result, Status, _validate_sample, _check_samples
+from .basis import verify_record
+from .checks import Result, Status, _validate_sample, _check_samples, check_patch
 from .claims import ACTIVITY, KINDS, check_conclusion, period_probe
-from .requirements import binding, evaluate, unresolved
+from .requirements import binding, combine, evaluate, unresolved
 from .log_facts import LOG_KINDS, check_log, clock_target
 
 
@@ -90,12 +91,16 @@ class Review:
     support: Result | None = None
     acceptance: Result | None = None
     log_evidence: dict | None = None
+    patch_policy: Result | None = None
+    patch_unverified: bool = False
 
     @property
     def decision(self):
         """Return only a requested check, never a verdict on the prose."""
         if self.acceptance is not None:
             return self.acceptance
+        if self.patch_policy is not None and self.patch_policy.status == Status.FAIL:
+            return self.patch_policy
         if self.facts is not None and self.facts.status == Status.FAIL:
             return self.facts
         if self.support is not None and self.support.status != Status.PASS:
@@ -103,14 +108,18 @@ class Review:
         return self.facts if self.facts is not None else self.support
 
     def as_dict(self):
+        not_verified = ["prose", "source_identity", "root_cause", "repair_correctness"]
+        if self.patch_unverified:
+            not_verified.append("patch_policy")
         return {"scope": "agent_review", "structure": self.structure.as_dict(),
                 **({"acceptance": self.acceptance.as_dict()} if self.acceptance else {}),
+                **({"patch_policy": self.patch_policy.as_dict()} if self.patch_policy else {}),
                 **({"log_evidence": self.log_evidence} if self.log_evidence else {}),
                 "matched_checks": self.matched_checks,
                 "observations": list(self.observations),
                 "support": self.support.as_dict() if self.support is not None else None,
                 "facts": self.facts.as_dict() if self.facts is not None else None,
-                "not_verified": ["prose", "source_identity", "root_cause", "repair_correctness"]}
+                "not_verified": not_verified}
 
 
 def _clock_review(report, structure, log, name, waveform):
@@ -125,45 +134,63 @@ def _clock_review(report, structure, log, name, waveform):
 
     claim = _section(report, "conclusion")
     kind = claim.get("kind")
+    idx = claim.get("sample_index")
     if (kind not in ACTIVITY or claim.get("subject") != target["signal"] or not _text(claim, "claim")
             or set(claim) != {"kind", "subject", "sample_index", "claim"}
-            or type(claim["sample_index"]) is not int or claim["sample_index"] != 0):
+            or type(idx) is not int or idx < 0):
         return missing(f"需要核对 {target['signal']} 是否跳变，单报检查器状态不足。")
     item = {key: target[key] for key in ("signal", "start_ns", "end_ns")}
     item["transition"] = "none" if kind == "no_transition" else "any"
     samples = _section(report, "evidence").get("samples")
-    if not _samples_ok(samples) or samples != [item]:
-        return missing(f"请仅提交 {item['signal']} 在 [{item['start_ns']}, {item['end_ns']}) ns "
-                       f"的 transition={item['transition']} 检查。")
+    if not _samples_ok(samples) or idx >= len(samples) or samples[idx] != item:
+        return missing(f"请提交 {item['signal']} 在 [{item['start_ns']}, {item['end_ns']}) ns "
+                       f"的 transition={item['transition']} 检查，并将 conclusion.sample_index 指向该项。")
     if waveform is None:
         return missing(f"缺少 {item['signal']} 的波形，请通过 --waveform 提供本次 VCD 或 FST。")
     records = []
-    facts = _check_samples(waveform, [item], isolate=True, observations=records, exact=True)
+    facts = _check_samples(waveform, samples, isolate=True, observations=records, exact=True)
     facts = replace(facts, scope="waveform_observations")
-    verdict = (check_conclusion(report, records, None, waveform) if records
-               else unresolved(facts.reason))
-    return Review(structure, facts, 1 if facts.status == Status.PASS else None, tuple(records),
-                  acceptance=verdict, log_evidence=target)
+    verdict = (check_conclusion(report, records, None, waveform)
+               if any(r["index"] == idx for r in records) else unresolved(facts.reason))
+    acceptance = verdict if facts.status == Status.PASS else combine([facts, verdict])
+    return Review(structure, facts, len(samples) if facts.status == Status.PASS else None, tuple(records),
+                  acceptance=acceptance, log_evidence=target)
 
 
 def review_report(report, *, waveform=None, basis=None, requirements=None, patch=None, log=None,
-                  clock_check=None):
+                  clock_check=None, rtl_dir=None, allowed=None, verify_key=None):
     """Only a caller-supplied waveform authorizes checking the reported samples."""
     structure = score_report(report)
+    if verify_key is not None:
+        if requirements is None and basis is None:
+            return Review(structure, None, acceptance=Result(Status.ABSTAIN, "无可验签的审核记录。", "signature"))
+        for record in (requirements, basis):
+            if record is not None:
+                status, reason = verify_record(record, verify_key)
+                if status != "PASS":
+                    return Review(structure, None, acceptance=Result(Status(status), reason, "signature"))
     if clock_check is not None:
-        if any(x is not None for x in (basis, requirements, patch)):
+        if any(x is not None for x in (basis, requirements, patch, rtl_dir, allowed)):
             return Review(structure, None, acceptance=unresolved("时钟跳变核验请与其他指定验收分开执行。"))
         return _clock_review(report, structure, log, clock_check, waveform)
     claim = _section(report, "conclusion")
     log_claim = claim.get("kind") in LOG_KINDS
     if log is not None and not log_claim:
         raise ValueError("--log requires a structured log claim")
-    if patch is not None and requirements is None:
+    if (patch is not None or rtl_dir is not None or allowed is not None) and requirements is None:
         raise ValueError("Patch binding requires reviewer requirements")
+    patch_policy = None
+    patch_unverified = False
     if requirements is not None:
-        error = binding(requirements, report, basis, patch, waveform)
+        error = binding(requirements, report, basis, patch, waveform, rtl_dir=rtl_dir, allowed=allowed)
         if error is not None:
             return Review(structure, None, acceptance=error)
+        effective_allowed = allowed if allowed is not None else requirements.get("allowed")
+        if patch is not None:
+            if rtl_dir is not None and effective_allowed:
+                patch_policy = check_patch(rtl_dir, patch, effective_allowed)
+            else:
+                patch_unverified = True
     facts = None
     matched = None
     records = []
@@ -191,5 +218,7 @@ def review_report(report, *, waveform=None, basis=None, requirements=None, patch
     else:
         support = check_conclusion(report, records, basis, waveform, bound_job=requirements is not None)
     if requirements is not None:
-        acceptance = evaluate(requirements, report, waveform, basis, facts, support)
-    return Review(structure, facts, matched, tuple(records), support, acceptance, log_evidence)
+        acceptance = evaluate(requirements, report, waveform, basis, facts, support,
+                              patch_policy=patch_policy)
+    return Review(structure, facts, matched, tuple(records), support, acceptance, log_evidence,
+                  patch_policy=patch_policy, patch_unverified=patch_unverified)

@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://miaonei233.github.io/ChipJudge/schemas/protocol.schema.json",
+  "title": "ChipJudge protocol configuration",
+  "description": "Rules sampled immediately before rising clock edges, with optional reset and settling.",
+  "type": "object",
+  "properties": {
+    "clock": {"$ref": "#/$defs/text"},
+    "reset": {
+      "type": "object",
+      "properties": {
+        "signal": {"$ref": "#/$defs/text"},
+        "active": {
+          "enum": [0, 1]
+        }
+      },
+      "required": ["signal", "active"],
+      "additionalProperties": false
+    },
+    "ready_valid": {
+      "oneOf": [
+        {"$ref": "#/$defs/readyValid"},
+        {
+          "type": "array",
+          "items": {"$ref": "#/$defs/readyValid"},
+          "minItems": 1
+        }
+      ]
+    },
+    "req_ack": {
+      "oneOf": [
+        {"$ref": "#/$defs/reqAck"},
+        {
+          "type": "array",
+          "items": {"$ref": "#/$defs/reqAck"},
+          "minItems": 1
+        }
+      ]
+    },
+    "no_x": {
+      "type": "object",
+      "properties": {
+        "signals": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/text"},
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "settle_cycles": {"type": "integer", "minimum": 0}
+      },
+      "required": ["signals"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["clock"],
+  "additionalProperties": false,
+  "anyOf": [
+    {
+      "required": ["ready_valid"]
+    },
+    {
+      "required": ["req_ack"]
+    },
+    {
+      "required": ["no_x"]
+    }
+  ],
+  "$defs": {
+    "text": {"type": "string", "pattern": "\\S"},
+    "readyValid": {
+      "type": "object",
+      "properties": {
+        "name": {"$ref": "#/$defs/text"},
+        "valid": {"$ref": "#/$defs/text"},
+        "ready": {"$ref": "#/$defs/text"},
+        "sel": {"$ref": "#/$defs/text"},
+        "last": {"$ref": "#/$defs/text"},
+        "payload": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/text"},
+          "uniqueItems": true
+        }
+      },
+      "required": ["valid", "ready"],
+      "additionalProperties": false
+    },
+    "reqAck": {
+      "type": "object",
+      "properties": {
+        "name": {"$ref": "#/$defs/text"},
+        "req": {"$ref": "#/$defs/text"},
+        "ack": {"$ref": "#/$defs/text"},
+        "max_cycles": {"type": "integer", "minimum": 1}
+      },
+      "required": ["req", "ack"],
+      "additionalProperties": false
+    }
+  }
+}

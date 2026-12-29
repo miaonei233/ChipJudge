@@ -48,12 +48,14 @@ class ReviewCliTests(unittest.TestCase):
         self.assertNotIn(self.row["conclusion"]["claim"], str(event))
 
     def test_no_waveform_is_not_a_factual_pass(self):
-        row = json.loads(self.invoke(0, "--report", self.report, "--json"))
+        # v0.9: score-only without --score-only exits 3 to prevent CI false passes.
+        row = json.loads(self.invoke(3, "--report", self.report, "--json"))
         self.assertEqual(row["structure"]["score"], 4)
         self.assertIsNone(row["facts"])
         self.assertIsNone(row["matched_checks"])
         self.assertNotIn("PASS", str(row))
-        lines = self.invoke(0, "--report", "-", stdin=b'{"evidence":{}}').splitlines()
+        self.assertEqual(json.loads(self.invoke(0, "--report", self.report, "--score-only", "--json"))["structure"]["score"], 4)
+        lines = self.invoke(2, "--report", "-", "--score-only", stdin=b'{"evidence":{}}').splitlines()
         self.assertEqual(len(lines), 4)
         self.assertIn("未核验", lines[2])
         self.assertIn("0/4", lines[1])

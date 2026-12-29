@@ -11,7 +11,19 @@
 
 一份调试报告可以四项齐全，同时把计数器的值读错。v0.7 的 `review` 给交付说明打结构分，还能对照独立指定的 VCD 或 FST 核验采样。两项结果分开显示。
 
-以下判决适用于四个独立检查命令。使用 `review` 时请分开查看 `facts` 和 `support`，仅评分也会退出 0。
+> **独立性与信任边界（必读）**：未启用签名时，ChipJudge 是无状态本地规则核验器，**不对输入文件来源做身份认证**——第三方独立性要求将 `--requirements`、`--basis`、`--waveform`、`--log`、`--patch`、`--rtl-dir` 与 `--allowed` 置于被审 AI 写权限之外。接入 CI 后，建议使用 **`pack-basis --sign-key-env`** 和 **`review --verify-key-env`**（纯标准库 `hmac-sha256`）给审核记录盖章验签，任意篡改或未签名记录都会被拦截。
+>
+> **v0.9.0–v0.9.5 主要更新**：
+> - `review` 未传任何核验物时默认退出 `3`；显式传入 `--score-only` 时 `4/4` 退出 `0`、`< 4/4` 退出 `2`（验收请以 `acceptance` / `patch_policy` / `facts` / `support` 为准，勿仅看 4 项结构分）。
+> - `pack-basis`：自动从波形、补丁、检查器 JSON 或标准 **JUnit XML**（`--junit`）打包生成 `basis.json`，并支持可选 `--sign-key-env` 签名（`hmac-sha256`）。
+> - `check-protocol`：在时钟上升沿前全波形扫描 `ready_valid`（反压稳定性）、`no_x`（复位释放后无 X/Z）及 `req_ack`（孤立 ack / 超时）。
+> - `diff-stimulus`：对比修前/修后两份波形在 `[start_ns, end_ns)` 内指定输入信号的初值与全部跳变是否完全一致。
+> - `schema [report|requirements|basis|protocol]`：输出内置的 JSON Schema（Draft 2020-12）定义。
+> - `judge-patch`（`v0.9.3`）：支持 `.svh` 头文件与所有引用它的 `.sv`/`.v` 联动 AST 检查（缺任一引用文件即拒判 `ABSTAIN`；预存于 `generate if` 分支内的 `$finish` 属未展开语法树的已知边界）。
+> - `review --requirements ... --patch ...` 传入 `--rtl-dir` 和 `--allowed`（或要求文件中的 `allowed`）时会调用 `check_patch` 执行防作弊扫描，违规直接 `FAIL`（退出 `2`）；否则 `not_verified` 会显式列出 `"patch_policy"`。
+> - `v0.9.5`：新增[大波形处理指南](docs/LARGE_WAVEFORMS.md)、可配置上限环境变量 `CHIPJUDGE_MAX_WAVE_BYTES`（默认 200 MB，硬上限 2 GB）及 VCD 加载热循环优化。
+
+以下判决适用于各独立检查命令。使用 `review` 时请分开查看 `acceptance`、`patch_policy`、`facts` 和 `support`。
 
 | 判决 | 文本输出 | 退出码 | 含义 |
 |---|---|---|---|
@@ -163,16 +175,20 @@ chipjudge check-samples --waveform clock.vcd --samples samples.json --json
 
 | CLI 命令 | Python API |
 |---|---|
-| `chipjudge review --report report.json [--log run.log] [--waveform run.vcd] [--basis record.json] [--requirements rules.json] [--patch fix.patch]` | `score_report(report)`, `review_report(report, *, waveform=None, basis=None, requirements=None, patch=None, log=None)` |
+| `chipjudge review --report report.json [--log run.log] [--waveform run.vcd] [--basis record.json] [--requirements rules.json] [--patch fix.patch] [--verify-key-env VAR]` | `score_report(report)`, `review_report(report, ...)` |
+| `chipjudge pack-basis --kind repair --subject s --run-id r [--waveform w] [--patch p] [--junit j.xml] [--sign-key-env VAR] [-o basis.json]` | `pack_basis(...)`, `sign_record(...)`, `verify_record(...)` |
 | `chipjudge judge-patch --rtl-dir rtl --patch fix.patch --allowed dut.sv` | `check_patch(root, patch, allowed)` |
 | `chipjudge check-samples --waveform run.vcd --samples samples.json` | `check_samples(waveform, samples)` |
+| `chipjudge check-protocol --waveform run.fst --config protocol.json` | `check_protocol(waveform, config)` |
 | `chipjudge check-coverage --waveform run.fst --config interface.json` | `check_coverage(waveform, config, hits=None)` |
+| `chipjudge diff-stimulus --before old.vcd --after new.vcd --signals clk rst_n --start-ns 0 --end-ns 100` | `diff_stimulus(before_wave, after_wave, signals, start_ns, end_ns)` |
 | `chipjudge check-hashes --root rtl --manifest hashes.json` | `check_hashes(root, expected)` |
+| `chipjudge schema [report\|requirements\|basis\|protocol]` | `importlib.resources.files("chipjudge.schemas")` |
 
 包顶层同时导出 `open_waveform`、`Result` 和 `Status`。
 
-- 五个 CLI 子命令均支持 `--json`，输出结构与 `result.as_dict()` 一致。
-- `check-samples`、`check-coverage`、`check-hashes` 均支持可选 `--patch <file>`（`judge-patch` 为必填），用于将该补丁的 SHA-256 摘要一并写入审计日志。
+- 所有判决类 CLI 子命令均支持 `--json`，输出结构与 `result.as_dict()` 一致。
+- `check-samples`、`check-protocol`、`check-coverage`、`diff-stimulus`、`check-hashes` 均支持可选 `--patch <file>`（`judge-patch` 为必填），用于将该补丁的 SHA-256 摘要一并写入审计日志。
 
 ## 检查项说明
 
@@ -187,7 +203,7 @@ chipjudge check-samples --waveform clock.vcd --samples samples.json --json
 
 ### `check-samples` — 四态单点、区间与时钟时序
 
-支持读取不超过 `200,000,000` 字节（200 MB）的 VCD 或 FST 波形，超限返回 `ABSTAIN`。
+支持读取默认不超过 `200,000,000` 字节（200 MB）的 VCD 或 FST 波形（可通过环境变量 `CHIPJUDGE_MAX_WAVE_BYTES` 上调至最高 2 GB；`vcd2fst` 压缩、FSDB 按窗导出及 `$dumpoff` 说明见[大波形处理指南](docs/LARGE_WAVEFORMS.md)），超限返回 `ABSTAIN`。
 
 - **单点采样**：必须写明 `phase`——`pre-edge` 取该时刻更新前的值，`post-edge` 取该时刻更新结束后的值：
   ```json

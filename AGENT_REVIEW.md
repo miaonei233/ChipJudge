@@ -1,6 +1,16 @@
-# ChipJudge v0.8.3 开发版 · Agent 交付自查
+# ChipJudge v0.9.5 开发版 · Agent 交付自查
 
-适用于芯片查因与修复建议。工程师照常提问，Agent 在自然语言答复之外提供一份简短的 UTF-8 JSON。没有结构化内容时提示未评分。工具不猜自由文本的含义，不评价文笔，也不按模型身份加减分。
+> **信任前提**：未启用签名时，工具不对输入文件作者或来源做认证；请将 `--requirements`、`--basis`、`--waveform`、`--log`、`--patch`、`--rtl-dir`、`--allowed` 置于被审 AI 写权限之外。CI 场景推荐用 `pack-basis --sign-key-env` 签名并用 `review --verify-key-env` 验签（`hmac-sha256`）。
+
+适用于芯片查因与修复建议。工程师照常提问，Agent 在自然语言答复之外提供一份简短的 UTF-8 JSON（格式见 `chipjudge schema report`）。验收请重点看 `acceptance`、`patch_policy`、`facts` 和 `support`，不要仅凭 4 项结构分判断结论可信度。工具不猜自由文本的含义，不评价文笔，也不按模型身份加减分。
+
+**v0.9.0–v0.9.5 关键变更**：
+- `review` 未传任何核验物（`--waveform` / `--log` / `--basis` / `--requirements` / `--clock-check`）时默认返回退出码 `3`；显式加 `--score-only` 时 `4/4` 退出 `0`，`< 4/4` 退出 `2`。
+- 新增 `pack-basis`（含 `--junit` 解析与 `--sign-key-env` 签名）、`check-protocol`（`ready_valid` / `no_x` / `req_ack`）、`diff-stimulus`（修前修后激励一致性对比）、`schema`（导出 4 份 JSON Schema）。
+- `review --requirements ... --patch ...` 传入 `--rtl-dir` 与 `--allowed`（或在要求文件中提供 `allowed` 列表）时，自动调用 `check_patch` 执行 RTL 防作弊扫描（含 `.svh` 联动检查），违规返回 `FAIL`（退出 `2`）；否则 `not_verified` 会显式列出 `"patch_policy"`。
+- `--requirements` 支持 `log_status` / `log_summary` / `log_applied` 与 `protocol`。
+- `--clock-check` 支持 SystemVerilog `generate` 索引路径（如 `tb.gen[0].clk`），且允许报告在包含目标时钟窗口的前提下附带辅助采样（如 `rst_n=1`）。
+- 支持 `chipjudge --version`（`0.9.5.dev0`）；大波形处理指南见 [docs/LARGE_WAVEFORMS.md](docs/LARGE_WAVEFORMS.md)（支持 `CHIPJUDGE_MAX_WAVE_BYTES` 最高 2 GB）。
 
 ## v0.8.3 · 指定检查某路时钟有没有跳变
 
@@ -123,7 +133,7 @@ python -m chipjudge review --report examples/repair.json --basis examples/repair
 ## 自动调用
 
 - `chipjudge review --report - --json` 从标准输入读取一份 UTF-8 JSON。正常结果含 structure、facts、observations、support、not_verified，CLI 在原审计位置追加同样的结果，不保存报告正文。审计记录可能包含信号名、实测值和路径。
-- 只评分时 facts 为 null，成功处理退出 0，分数不触发放行。没有整份报告的 PASS。无法评分时返回 ABSTAIN，退出 3，不生成结构分。
+- 没有核验物且未加 `--score-only` 时返回 `ABSTAIN`（退出 `3`）；显式传入 `--score-only` 时 `facts` 为 `null`，`4/4` 退出 `0`、`< 4/4` 退出 `2`。需要验收结论时请始终检查 `acceptance` / `patch_policy` / `facts` / `support`。
 - 指定 `--waveform` 后，facts 对照该 VCD/FST 与 evidence.samples。source 仅作文字引用，工具不自动打开它。已请求的检查全部通过退出 0，任一 FAIL 退出 2，其余有 ABSTAIN 则退出 3。缺样本、缺文件或信号不明时无法核验。有明确反例时优先报错。数据来源、根因和修复正确性仍未验证。
 - Python 入口为 `score_report(report)` 和 `review_report(report, waveform=path, basis=record)`，结果支持 `as_dict()`。Python 调用者直接传字典，未识别的报告抛 ValueError。Python API 不写 CLI 审计。
 
@@ -149,4 +159,4 @@ The v0.8 checkout supports one explicit claim per report. For a point, add a zer
 
 For no_transition, reference a transition=none window. For period_violation, supply a matching window and a separate reviewer specification via --basis. PASS confirms the violation. For root_cause, repair or regression_passed, use a separate reviewer record with the same kind, subject and run_id as the executed job. See examples/repair-basis.json. Records are trusted inputs, not authenticated by the tool.
 
-Use nonempty strings for the basic text fields. The caller chooses the waveform via `--waveform`. The source label never opens a file. Score-only success exits 0 with `facts: null`. For requested checks, exit 0 means all of them matched, 2 indicates a contradiction and 3 indicates missing or unusable evidence. Unscorable inputs exit 3. Only a waveform PASS reports a numeric `matched_checks`. Review does not verify the prose, source identity, root cause or overall fix.
+Use nonempty strings for the basic text fields. The caller chooses the waveform via `--waveform`. The source label never opens a file. Without verification inputs, `review` exits 3 by default; pass `--score-only` explicitly to exit 0 on 4/4 or 2 on <4/4. For requested checks, exit 0 means all of them matched, 2 indicates a contradiction and 3 indicates missing or unusable evidence. Unscorable inputs exit 3. Only a waveform PASS reports a numeric `matched_checks`. Review does not verify prose or root cause; use `pack-basis --sign-key-env` and `review --verify-key-env` to authenticate reviewer records with HMAC-SHA256.
