@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from chipjudge import check_hashes, check_patch, check_samples
+from chipjudge.waveform import has_pylibfst
 
 
 RTL = """module m(input logic a, output logic y);
@@ -238,6 +239,7 @@ class StageOneTests(unittest.TestCase):
             self.wave.write_text(bad, encoding="utf-8")
             self.verdict(check_samples(self.wave, self.samples), "ABSTAIN")
 
+    @unittest.skipUnless(has_pylibfst(), "requires pylibfst")
     def test_fst_check_matches_and_mismatches(self):
         path = Path(__file__).parent / "fixtures" / "counter.fst"
         sample = {"signal": "tb_counter.u_dut.cnt", "time_ns": 20, "value": "00000001", "phase": "post-edge"}
