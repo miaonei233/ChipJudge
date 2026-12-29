@@ -12,19 +12,26 @@ from typing import Sequence
 
 from .rtl_ast import (
     SAFE_SYSTEM_FUNCTIONS, SAFE_SVA_FUNCTIONS, _analyze_rtl_ast_safety_detail,
-    _is_module_instantiation, _parse_syntax_tree, _staged_source_root, has_pyslang,
+    _collect_ast_safety_profile, _is_module_instantiation, _parse_syntax_tree,
+    _staged_source_root, has_pyslang,
 )
 
 _DOLLAR_TOKEN_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z_0-9$]*)?")
 _SYMLINK_MODE_RE = re.compile(r"(?m)^(?:new file mode|old mode|new mode)\s+120000\s*$")
 _SIM_ONLY_KEYWORD_RE = re.compile(r"\b(?:force|release|deassign|initial)\b")
+_FINAL_RE = re.compile(r"\bfinal\b")
+_SYNTH_PRAGMA_RE = re.compile(
+    r"(?i)(?://|/\*)[ \t]*(synopsys|synthesis|pragma|mentor|cadence|verilator)[ \t]+"
+    r"((?:translate_|synthesis_)?)(off|on)\b"
+)
+_OBJECT_MACRO_REF = re.compile(r"\x60[A-Za-z_][A-Za-z0-9_$]*$")
 _ATTRIBUTE_DELIMITER = re.compile(r"\(\*(?![ \t]*\))|(?<!\()\*\)")
 _ASSERT_MACRO_NAME = r"\x60(?:[A-Z][A-Z0-9_]*_)?ASSERT(?:_[A-Z0-9_]+)?"
 _ASSERT_PRESENT_RE = re.compile(r"\bassert\b|" + _ASSERT_MACRO_NAME + r"\s*\(")
 _ASSERT_MACRO_START_RE = re.compile(r"^\s*" + _ASSERT_MACRO_NAME + r"\s*\(")
 
 
-def strip_verilog_comments(source: str) -> tuple[str, bool]:
+def strip_verilog_comments(source: str, *, masked_regions: Counter | None = None) -> tuple[str, bool]:
     """Strip ``//`` and multi-line ``/* ... */`` Verilog comments preserving line count.
 
     Tracks string literals (``"..."`` with ``\\`` escapes) so ``//`` and ``/*``
@@ -37,6 +44,7 @@ def strip_verilog_comments(source: str) -> tuple[str, bool]:
     in_block = False
     in_line = False
     in_string = False
+    masking = None
     while i < length:
         ch = source[i]
         if in_line:
@@ -73,24 +81,40 @@ def strip_verilog_comments(source: str) -> tuple[str, bool]:
                 in_string = True
                 out.append(ch)
                 i += 1
-            elif ch == "/" and i + 1 < length and source[i + 1] == "/":
-                in_line = True
-                out.append(" ")
-                i += 2
-            elif ch == "/" and i + 1 < length and source[i + 1] == "*":
-                in_block = True
+            elif ch == "/" and i + 1 < length and source[i + 1] in "/*":
+                in_line = source[i + 1] == "/"
+                in_block = not in_line
+                if masked_regions is not None and (pragma := _SYNTH_PRAGMA_RE.match(source, i)):
+                    tool, prefix, mode = (part.lower() for part in pragma.groups())
+                    if mode == "off":
+                        masked_regions[tool, prefix] += 1
+                        if masking is None:
+                            masking = (tool, prefix, len(out))
+                    elif masking and masking[:2] == (tool, prefix):
+                        masked_regions[tool, prefix, "".join(out[masking[2]:]).strip()] += 1
+                        masking = None
                 out.append(" ")
                 i += 2
             else:
                 out.append(ch)
                 i += 1
+    if masking and masked_regions is not None:
+        masked_regions[masking[0], masking[1], "".join(out[masking[2]:]).strip(), "open"] += 1
     return "".join(out), in_block
+
+
+def _has_final_block(code: str) -> bool:
+    for match in _FINAL_RE.finditer(code):
+        prefix = code[:match.start()].rstrip()
+        if not re.search(r"\bassert$", prefix):
+            return True
+    return False
 
 
 def _has_unsafe_tokens_stripped(code: str) -> bool:
     if chr(96) in code or '"' in code:
         return True
-    if "#" in code or _ATTRIBUTE_DELIMITER.search(code) or _SIM_ONLY_KEYWORD_RE.search(code):
+    if "#" in code or _ATTRIBUTE_DELIMITER.search(code) or _SIM_ONLY_KEYWORD_RE.search(code) or _has_final_block(code):
         return True
     for match in _DOLLAR_TOKEN_RE.finditer(code):
         if match.start() > 0 and (code[match.start() - 1].isalnum() or code[match.start() - 1] == "_"):
@@ -216,6 +240,18 @@ def _mask_ast_approvals(source: str, spans: set[tuple[int, int, str]]) -> str:
             if (unclosed or not head or not code.endswith(")")
                     or not _clean_macro_arguments(code[head.end():-1], assertion=category == "assertion_macro")):
                 continue
+        elif category == "value_macro":
+            code, unclosed = strip_verilog_comments(text)
+            code_stripped = code.strip()
+            if unclosed:
+                continue
+            if _OBJECT_MACRO_REF.fullmatch(code_stripped):
+                pass
+            else:
+                head = _MACRO_CALL.match(code_stripped)
+                if (not head or not code_stripped.endswith(")")
+                        or not _clean_macro_arguments(code_stripped[head.end():-1], assertion=False)):
+                    continue
         elif category == "attribute":
             code, unclosed = strip_verilog_comments(text)
             if (unclosed or not code.startswith("(*") or not code.endswith("*)")
@@ -260,24 +296,21 @@ _SPLIT_MACROS = frozenset({
     "SYNTHESIS", "SYNTH", "SIM", "SIMULATION", "VERILATOR", "ICARUS", "IVERILOG",
     "VCS", "XCELIUM", "INCA", "NCVERILOG", "MODELSIM", "QUESTA", "SIMULATOR", "RTL_SIM",
     "FUNC_SIM", "__ICARUS__", "__VERILATOR__",
+    "YOSYS", "__YOSYS__", "SYNOPSYS", "DC_SHELL", "VIVADO", "QUARTUS", "GENUS", "DESIGN_COMPILER",
+    "FPGA", "ASIC", "SV_SIM", "SIM_ONLY", "TESTBENCH",
 })
 
 
-def _split_macros_in_edit(
-    lines: list[str], paths: list[tuple[tuple[str, ...], ...]], start: int, end: int,
-) -> set[str]:
-    """Include tests on changed directives and enclosing arms of changed code."""
-    macros: set[str] = set()
-    for line, scopes in zip(lines[start:end], paths[start:end]):
-        match = _CONDITIONAL_LINE.fullmatch(line)
-        if match and match[2] in _SPLIT_MACROS:
-            macros.add(match[2])
-        for scope in scopes:
-            for condition in scope:
-                name = condition.partition(" ")[2]
-                if name in _SPLIT_MACROS:
-                    macros.add(name)
-    return macros
+def _split_views(scopes):
+    """Reach the edited arm before toggling each tool macro independently."""
+    flags = {}
+    for scope in scopes:
+        for i, condition in enumerate(scope):
+            directive, _, name = condition.partition(" ")
+            if name:
+                flags[name] = (directive != "ifndef") == (i == len(scope) - 1)
+    for macro in _SPLIT_MACROS.intersection(flags):
+        yield macro, tuple(sorted((k, v) for k, v in flags.items() if k != macro))
 
 
 def _split_macros_in_diff(
@@ -286,12 +319,22 @@ def _split_macros_in_diff(
     after_lines: list[str],
     after_paths: list[tuple[tuple[str, ...], ...]],
     operations: Sequence[tuple[str, int, int, int, int]],
-) -> set[str]:
-    macros: set[str] = set()
+) -> set[tuple[str, tuple[tuple[str, bool], ...]]]:
+    macros = set()
+    references = set()
     for tag, i1, i2, j1, j2 in operations:
         if tag != "equal":
-            macros.update(_split_macros_in_edit(before_lines, before_paths, i1, i2))
-            macros.update(_split_macros_in_edit(after_lines, after_paths, j1, j2))
+            for lines, paths, start, end in ((before_lines, before_paths, i1, i2),
+                                             (after_lines, after_paths, j1, j2)):
+                for line, scopes in zip(lines[start:end], paths[start:end]):
+                    macros.update(_split_views(scopes))
+                    references.update(re.findall(r"\x60([A-Za-z_][A-Za-z0-9_$]*)", line))
+    # A newly used value macro may have different pre-existing definitions.
+    if references:
+        for line, scopes in zip(after_lines, after_paths):
+            match = re.match(r"\s*\x60define\s+([A-Za-z_][A-Za-z0-9_$]*)", line)
+            if match and match[1] in references:
+                macros.update(_split_views(scopes))
     return macros
 
 
@@ -381,6 +424,12 @@ def _mask_sva_tokens(lines: list[str], contexts: list[tuple[int, int]]) -> list[
 
 _MISSING_AST_VIEW = "ast: pyslang is required to verify conditional behavioral views"
 
+_INTEGER = r"(?:[0-9][0-9_]*(?:'[sS]?[bBoOdDhH][0-9a-fA-F_]+)?|'[01])"
+_NUMERIC_DEFINE = re.compile(
+    rf"[ \t]*`define[ \t]+([A-Za-z_][A-Za-z0-9_$]*)[ \t]+"
+    rf"(?:{_INTEGER}|\([ \t]*{_INTEGER}[ \t]*\)|\[[ \t]*{_INTEGER}[ \t]*:[ \t]*{_INTEGER}[ \t]*\])[ \t]*"
+)
+
 
 def scan_rtl_diff_safety(
     before_source: str,
@@ -403,8 +452,11 @@ def scan_rtl_diff_safety(
     """
     before_source = before_source.replace("\r\n", "\n").replace("\r", "\n")
     after_source = after_source.replace("\r\n", "\n").replace("\r", "\n")
-    before_code, _ = strip_verilog_comments(before_source)
-    after_code, after_unclosed = strip_verilog_comments(after_source)
+    before_regions, after_regions = Counter(), Counter()
+    before_code, _ = strip_verilog_comments(before_source, masked_regions=before_regions)
+    after_code, after_unclosed = strip_verilog_comments(after_source, masked_regions=after_regions)
+    if after_regions - before_regions:
+        return ["forbidden synthesis translate_off pragma"]
     if after_unclosed:
         return ["<unclosed block comment /*>"]
 
@@ -415,11 +467,23 @@ def scan_rtl_diff_safety(
     # A guard change can activate unsafe code even when its literal line stays unchanged.
     matcher = difflib.SequenceMatcher(None, list(zip(before_lines, before_paths)), list(zip(after_lines, after_paths)))
     operations = matcher.get_opcodes()
+    # Only paired object constants in the same conditional arm may bypass
+    # the directive and raw backtick checks. Keep the real text for the AST.
+    constants = set()
+    if filename.lower().endswith(".svh") and conditionals_valid:
+        for tag, i1, i2, j1, j2 in operations:
+            if tag != "replace" or i2 - i1 != j2 - j1:
+                continue
+            for i, j in zip(range(i1, i2), range(j1, j2)):
+                old = _NUMERIC_DEFINE.fullmatch(before_lines[i])
+                new = _NUMERIC_DEFINE.fullmatch(after_lines[j])
+                if old and new and old[1] == new[1] and before_paths[i] == after_paths[j]:
+                    constants.add(j)
     directives = [
         f"L{lineno + 1}: forbidden preprocessor directive"
         for tag, _, _, start, end in operations if tag in ("replace", "insert")
         for lineno in range(start, end)
-        if _FORBIDDEN_DIRECTIVE_RE.search(_quoted_blanks(after_lines[lineno]))
+        if lineno not in constants and _FORBIDDEN_DIRECTIVE_RE.search(_quoted_blanks(after_lines[lineno]))
     ]
     if directives:
         return directives
@@ -485,7 +549,7 @@ def scan_rtl_diff_safety(
                         continue
                     violations.append(f"L{lineno + 1}: invalid conditional preprocessor directive")
                     continue
-                if lineno in safe_assert_lines:
+                if lineno in safe_assert_lines or lineno in constants:
                     continue
                 if (_has_unsafe_tokens_stripped(checked_lines[lineno])
                         and (sva_lines[lineno] == line or _has_unsafe_tokens_stripped(
@@ -493,6 +557,60 @@ def scan_rtl_diff_safety(
                         ))):
                     violations.append(f"L{lineno + 1}: {line.strip()}")
     return violations
+
+
+_INCLUDE = re.compile(_STRING_LITERAL.pattern + r'|\x60[ \t]*include\b\s*(?:"([^"\n]+)"|<([^>\n]+)>)?')
+
+
+def _affected_modules(root: Path, sources: dict[str, Path], changed: set[str]) -> set[str]:
+    """Follow literal includes backwards, including through intermediate headers."""
+    users: dict[Path, set[str]] = {}
+    root = root.resolve()
+    error = f"{min(changed)}: cannot verify changes in all including modules"
+
+    def scan_error(exc):
+        raise ValueError(error) from exc
+
+    def local(path):
+        return not path.is_symlink() and path.resolve().is_relative_to(root)
+
+    for directory, dirs, files in os.walk(root, onerror=scan_error):
+        parent = Path(directory)
+        dirs[:] = [d for d in dirs if d.lower() != ".git" and local(parent / d)]
+        for file in files:
+            path = parent / file
+            if path.suffix.lower() not in {".sv", ".v", ".svh"} or not local(path) or not path.is_file():
+                continue
+            code, _ = strip_verilog_comments(path.read_text(encoding="utf-8"))
+            for match in _INCLUDE.finditer(code):
+                if match[0].startswith('"'):
+                    continue
+                target = match[1] or match[2]
+                if not target:  # A computed include could reference any header.
+                    raise ValueError(error)
+                key = Path(target.replace("\\", "/")).name
+                users.setdefault(Path(key), set()).add(path.relative_to(root).as_posix())
+
+    modules = set()
+    for name in sorted(changed):
+        pending = [name]
+        seen = set()
+        found = False
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            for user in users.get(Path(Path(current).name), ()):
+                if user not in sources:
+                    raise ValueError(f"{name}: cannot verify changes in all including modules")
+                if Path(user).suffix.lower() in {".sv", ".v"}:
+                    modules.add(user)
+                    found = True
+                pending.append(user)
+        if not found:
+            raise ValueError(f"{name}: cannot verify changes in all including modules")
+    return modules
 
 
 def inspect_patch(root: Path, patch: str, sources: dict[str, Path]) -> str | None:
@@ -504,7 +622,9 @@ def inspect_patch(root: Path, patch: str, sources: dict[str, Path]) -> str | Non
     ):
         return "Forbidden file, link or mode change"
     with TemporaryDirectory(prefix="chipjudge-") as scratch:
-        stage = Path(scratch).resolve()
+        stage = Path(scratch).resolve() / "after"
+        before_stage = stage.parent / "before"
+        stage.mkdir()
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         env["GIT_CEILING_DIRECTORIES"] = str(stage.parent)
 
@@ -546,30 +666,66 @@ def inspect_patch(root: Path, patch: str, sources: dict[str, Path]) -> str | Non
                 files.add(path.relative_to(stage).as_posix())
         if files != edits:
             return "Patch changed the set of files"
-        headers = [path for path in sources.values() if path.suffix.lower() == ".svh"]
-        header_dirs = list(dict.fromkeys(path.parent for path in headers))
-        # Check header edits first. Never approve a joint patch by expanding the
-        # original header while the staged copy changes its meaning.
-        for name in sorted(original, key=lambda n: sources[n].suffix.lower() != ".svh"):
+        headers = {n for n in sources if sources[n].suffix.lower() == ".svh"}
+        header_dirs = list(dict.fromkeys(Path(n).parent for n in sources if n in headers))
+        baseline = patched = root
+        if edits & headers:
+            baseline, patched = before_stage, stage
+            for name, source in sources.items():
+                if name not in original:
+                    original[name] = source.read_text(encoding="utf-8")
+                for directory in (before_stage, stage):
+                    dest = directory / name
+                    if not dest.resolve().is_relative_to(directory):
+                        return f"Outside patch staging directory: {name!r}"
+                    if directory == stage and name in edits:
+                        continue
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(original[name].encode())
+
+        changed = set()
+
+        def check_source(name):
             before = original[name]
             after = (stage / name).read_text(encoding="utf-8")
-            if before == after:
+            if name in edits and before == after:
                 return f"{name}: empty edit"
-            inc = [sources[name].parent, root, *header_dirs]
-            with _staged_source_root(root):
-                tree, _ = _parse_syntax_tree(before, name=name, include_dirs=inc)
+            dirs = [Path(name).parent, Path("."), *header_dirs]
+            old_inc = [baseline / d for d in dirs]
+            inc = [patched / d for d in dirs]
+            with _staged_source_root(baseline):
+                tree, _ = _parse_syntax_tree(before, name=name, include_dirs=old_inc)
                 if any(d.isError() for d in tree.diagnostics):
                     raise ValueError(f"{name}: cannot parse original RTL")
+                if baseline != patched:
+                    old = _collect_ast_safety_profile(before, filename=name, include_dirs=old_inc)
+            with _staged_source_root(patched):
                 violations = scan_rtl_diff_safety(before, after, filename=name, include_dirs=inc)
                 for violation in violations:
                     if violation.startswith("ast: cannot verify"):
                         raise ValueError(f"{name}: {violation}")
                     if violation != _MISSING_AST_VIEW:
                         return f"{name}: {violation}"
-                if sources[name].suffix.lower() == ".svh":
+                if name in headers:
                     if strip_verilog_comments(before)[0] != strip_verilog_comments(after)[0]:
-                        raise ValueError(f"{name}: cannot verify changes in all including modules")
+                        changed.add(name)
                 tree, _ = _parse_syntax_tree(after, name=name, include_dirs=inc)
                 if any(d.isError() for d in tree.diagnostics):
                     return f"{name}: invalid patched RTL"
+                # The ordinary diff scanner shares one include path for both
+                # inputs. Compare actual expansions across the two trees too.
+                if baseline != patched:
+                    new = _collect_ast_safety_profile(after, filename=name, include_dirs=inc)
+                    if old["assertions"] - new["assertions"]:
+                        return f"{name}: ast: removed/weakened assertion"
+                    if new["sim_constructs"] - old["sim_constructs"]:
+                        return f"{name}: ast: forbidden simulation construct"
+
+        for name in sorted(edits & headers):
+            if violation := check_source(name):
+                return violation
+        modules = _affected_modules(root, sources, changed) if changed else set()
+        for name in sorted((edits - headers) | modules):
+            if violation := check_source(name):
+                return violation
     return None

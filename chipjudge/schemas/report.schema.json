@@ -1,0 +1,230 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://miaonei233.github.io/ChipJudge/schemas/report.schema.json",
+  "title": "ChipJudge agent report",
+  "description": "Complete four-section handoff. Review also scores partial reports. Sample indices are zero-based and checked against evidence at review time.",
+  "type": "object",
+  "properties": {
+    "agent": {"description": "Optional agent metadata."},
+    "conclusion": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "observation",
+            "transition",
+            "no_transition",
+            "period_violation",
+            "repair",
+            "regression_passed",
+            "root_cause",
+            "log_status",
+            "log_summary",
+            "log_applied",
+            "hypothesis",
+            "proposal"
+          ]
+        },
+        "subject": {"$ref": "#/$defs/text"},
+        "claim": {"$ref": "#/$defs/text"},
+        "sample_index": {"type": "integer", "minimum": 0},
+        "value": {"type": "string"},
+        "total": {"type": "integer", "minimum": 1},
+        "errors": {"type": "integer", "minimum": 0}
+      },
+      "required": ["kind", "subject", "claim"],
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {"const": "observation"},
+            "value": {"type": "string", "pattern": "^[01xXzZ]+$"}
+          },
+          "dependentRequired": {
+            "value": ["sample_index"],
+            "sample_index": ["value"]
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": ["transition", "no_transition", "period_violation"]
+            },
+            "value": false
+          },
+          "required": ["sample_index"]
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": ["repair", "regression_passed", "root_cause", "proposal", "hypothesis"]
+            },
+            "sample_index": false,
+            "value": false
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "log_summary"},
+            "subject": {"const": "TOTAL"},
+            "claim": {"$ref": "#/$defs/text"},
+            "total": {"type": "integer", "minimum": 1, "maximum": 999999999999},
+            "errors": {"type": "integer", "minimum": 0, "maximum": 999999999999}
+          },
+          "required": ["kind", "subject", "claim", "total", "errors"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "log_status"},
+            "subject": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.:/-]{0,191}$"},
+            "claim": {"$ref": "#/$defs/text"},
+            "value": {
+              "enum": ["PASS", "FAIL"]
+            }
+          },
+          "required": ["kind", "subject", "claim", "value"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "log_applied"},
+            "subject": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.:/-]{0,191}$"},
+            "claim": {"$ref": "#/$defs/text"},
+            "value": {"type": "string", "pattern": "^[A-Za-z0-9_.+-]{1,96}$"}
+          },
+          "required": ["kind", "subject", "claim", "value"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "evidence": {
+      "type": "object",
+      "properties": {
+        "source": {"$ref": "#/$defs/text"},
+        "observation": {"$ref": "#/$defs/text"},
+        "samples": {"$ref": "#/$defs/samples"}
+      },
+      "required": ["source"],
+      "anyOf": [
+        {
+          "required": ["observation"]
+        },
+        {
+          "required": ["samples"]
+        }
+      ]
+    },
+    "verification": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "enum": ["run", "not_run"]
+        },
+        "detail": {"$ref": "#/$defs/text"},
+        "run_id": {"$ref": "#/$defs/text"}
+      },
+      "required": ["state", "detail"]
+    },
+    "follow_up": {
+      "type": "object",
+      "properties": {
+        "action": {"$ref": "#/$defs/text"},
+        "criterion": {"$ref": "#/$defs/text"},
+        "scope": {"$ref": "#/$defs/text"},
+        "basis": {"$ref": "#/$defs/text"}
+      },
+      "required": [],
+      "anyOf": [
+        {
+          "required": ["action", "criterion"]
+        },
+        {
+          "required": ["scope", "basis"]
+        }
+      ]
+    }
+  },
+  "required": ["conclusion", "evidence", "verification", "follow_up"],
+  "additionalProperties": false,
+  "$defs": {
+    "text": {"type": "string", "pattern": "\\S"},
+    "signal": {"type": "string", "pattern": "^\\S(?:[\\s\\S]*\\S)?$"},
+    "samples": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/sample"},
+      "minItems": 1
+    },
+    "sample": {
+      "description": "Point or half-open window in nanoseconds. The checker requires start_ns < end_ns.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "signal": {"$ref": "#/$defs/signal"},
+            "time_ns": {"type": "number", "minimum": 0},
+            "phase": {
+              "enum": ["pre-edge", "post-edge"]
+            },
+            "value": {"type": "string", "pattern": "^[01xXzZ]+$"}
+          },
+          "required": ["signal", "time_ns", "phase", "value"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "signal": {"$ref": "#/$defs/signal"},
+            "start_ns": {"type": "number", "minimum": 0},
+            "end_ns": {"type": "number", "exclusiveMinimum": 0},
+            "value": {
+              "enum": ["0", "1"]
+            }
+          },
+          "required": ["signal", "start_ns", "end_ns", "value"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "signal": {"$ref": "#/$defs/signal"},
+            "start_ns": {"type": "number", "minimum": 0},
+            "end_ns": {"type": "number", "exclusiveMinimum": 0},
+            "transition": {
+              "enum": ["any", "none"]
+            }
+          },
+          "required": ["signal", "start_ns", "end_ns", "transition"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "signal": {"$ref": "#/$defs/signal"},
+            "start_ns": {"type": "number", "minimum": 0},
+            "end_ns": {"type": "number", "exclusiveMinimum": 0},
+            "period_ns": {"type": "number", "exclusiveMinimum": 0},
+            "high_ns": {"type": "number", "exclusiveMinimum": 0},
+            "low_ns": {"type": "number", "exclusiveMinimum": 0},
+            "tolerance_ns": {"type": "number", "minimum": 0}
+          },
+          "required": ["signal", "start_ns", "end_ns", "tolerance_ns"],
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": ["period_ns"]
+            },
+            {
+              "required": ["high_ns"]
+            },
+            {
+              "required": ["low_ns"]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

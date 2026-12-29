@@ -188,6 +188,9 @@ def _collect_ast_safety_profile(
     parsed_assertion_lines: set[int] = set()
     approved_spans: set[tuple[int, int, str]] = set()
     unsafe_expansions: set[tuple[int, int]] = set()
+    expansion_edges = {}
+    expression_candidates = set()
+    impure_values = set()
     syntax_clean = not any(diag.isError() for diag in tree.diagnostics)
 
     def physical_span(node: Any, *, macro: bool = False) -> tuple[int, int] | None:
@@ -228,12 +231,62 @@ def _collect_ast_safety_profile(
     assertion_time_tasks = frozenset({"$time", "$stime", "$realtime"})
     sim_only_kinds = {
         SyntaxKind.InitialBlock: "initial",
+        SyntaxKind.FinalBlock: "final",
         SyntaxKind.ProceduralForceStatement: "force",
         SyntaxKind.ProceduralReleaseStatement: "release",
         SyntaxKind.ProceduralDeassignStatement: "deassign",
         SyntaxKind.ProceduralAssignStatement: "procedural_assign",
         SyntaxKind.DelayControl: "#delay",
         SyntaxKind.CycleDelay: "procedural ##delay",
+    }
+    value_macro_kinds = {
+        SyntaxKind.IntegerLiteralExpression,
+        SyntaxKind.IntegerVectorExpression,
+        SyntaxKind.RealLiteralExpression,
+        SyntaxKind.UnbasedUnsizedLiteralExpression,
+        SyntaxKind.IdentifierName,
+        SyntaxKind.ScopedName,
+        SyntaxKind.ParenthesizedExpression,
+        SyntaxKind.ConcatenationExpression,
+        SyntaxKind.MultipleConcatenationExpression,
+        SyntaxKind.ConditionalExpression,
+        SyntaxKind.ElementSelectExpression,
+        SyntaxKind.MemberAccessExpression,
+        SyntaxKind.CastExpression,
+        SyntaxKind.AddExpression,
+        SyntaxKind.SubtractExpression,
+        SyntaxKind.MultiplyExpression,
+        SyntaxKind.DivideExpression,
+        SyntaxKind.ModExpression,
+        SyntaxKind.PowerExpression,
+        SyntaxKind.BinaryAndExpression,
+        SyntaxKind.BinaryOrExpression,
+        SyntaxKind.BinaryXorExpression,
+        SyntaxKind.BinaryXnorExpression,
+        SyntaxKind.LogicalAndExpression,
+        SyntaxKind.LogicalOrExpression,
+        SyntaxKind.LogicalShiftLeftExpression,
+        SyntaxKind.LogicalShiftRightExpression,
+        SyntaxKind.ArithmeticShiftLeftExpression,
+        SyntaxKind.ArithmeticShiftRightExpression,
+        SyntaxKind.EqualityExpression,
+        SyntaxKind.InequalityExpression,
+        SyntaxKind.CaseEqualityExpression,
+        SyntaxKind.CaseInequalityExpression,
+        SyntaxKind.LessThanExpression,
+        SyntaxKind.LessThanEqualExpression,
+        SyntaxKind.GreaterThanExpression,
+        SyntaxKind.GreaterThanEqualExpression,
+        SyntaxKind.UnaryBitwiseAndExpression,
+        SyntaxKind.UnaryBitwiseNandExpression,
+        SyntaxKind.UnaryBitwiseNorExpression,
+        SyntaxKind.UnaryBitwiseNotExpression,
+        SyntaxKind.UnaryBitwiseOrExpression,
+        SyntaxKind.UnaryBitwiseXnorExpression,
+        SyntaxKind.UnaryBitwiseXorExpression,
+        SyntaxKind.UnaryLogicalNotExpression,
+        SyntaxKind.UnaryMinusExpression,
+        SyntaxKind.UnaryPlusExpression,
     }
 
     def _is_macro_assertion_only_initial(init_node: Any) -> bool:
@@ -279,24 +332,76 @@ def _collect_ast_safety_profile(
         return f"{lbl}assert({pred})[fail={int(has_fail_task)}]"
 
     def _assertion_context(node: Any) -> str:
-        # A predicate can be preserved verbatim but disabled by its enclosing if.
+        # A predicate can be preserved verbatim but disabled by its enclosing
+        # control flow or generate block.
         controls = []
         parent = node.parent
         while parent is not None:
-            if parent.kind == SyntaxKind.ConditionalStatement:
+            pk = parent.kind
+            if pk == SyntaxKind.ConditionalStatement:
                 controls.append("if " + _syntax_signature(parent.predicate))
-            elif parent.kind == SyntaxKind.IfGenerate:
+            elif pk == SyntaxKind.IfGenerate:
                 controls.append("generate if " + _syntax_signature(parent.condition))
-            elif parent.kind == SyntaxKind.ElseClause:
+            elif pk == SyntaxKind.CaseGenerate:
+                controls.append("generate case " + _syntax_signature(parent.condition))
+            elif pk == SyntaxKind.LoopGenerate:
+                controls.append("generate for " + ";".join(map(_syntax_signature, (
+                    parent.identifier, parent.initialExpr, parent.stopExpr, parent.iterationExpr))))
+            elif pk == SyntaxKind.CaseStatement:
+                kw = _token_text(getattr(parent, "caseKeyword", None))
+                controls.append(f"{kw or 'case'} " + _syntax_signature(parent.expr))
+            elif pk in (SyntaxKind.StandardCaseItem, SyntaxKind.DefaultCaseItem, SyntaxKind.PatternCaseItem):
+                # Earlier arms can shadow this arm. Every other arm guards default.
+                labels = []
+                for item in parent.parent.items:
+                    if item.kind == SyntaxKind.StandardCaseItem:
+                        labels.append(_syntax_signature(item.expressions))
+                    elif item.kind == SyntaxKind.PatternCaseItem:
+                        labels.append(_syntax_signature(item.pattern) + " &&& " + _syntax_signature(item.expr))
+                    if item == parent and pk != SyntaxKind.DefaultCaseItem:
+                        break
+                controls.append(f"{pk} " + ";".join(labels))
+            elif pk == SyntaxKind.RandCaseStatement:
+                controls.append("randcase")
+            elif pk == SyntaxKind.RandCaseItem:
+                controls.append("randcase_item " + _syntax_signature(getattr(parent, "expr", None)))
+            elif pk == SyntaxKind.LoopStatement:
+                controls.append(_token_text(parent.repeatOrWhile) + " " + _syntax_signature(parent.expr))
+            elif pk == SyntaxKind.WaitStatement:
+                controls.append("wait " + _syntax_signature(parent.expr))
+            elif pk == SyntaxKind.DoWhileStatement:
+                controls.append("do_while " + _syntax_signature(getattr(parent, "expr", None)))
+            elif pk == SyntaxKind.ForLoopStatement:
+                controls.append("for " + ";".join(map(_syntax_signature, (
+                    parent.initializers, parent.stopExpr, parent.steps))))
+            elif pk == SyntaxKind.ForeachLoopStatement:
+                controls.append("foreach " + _syntax_signature(getattr(parent, "loopList", None)))
+            elif pk == SyntaxKind.ForeverStatement:
+                controls.append("forever")
+            elif pk == SyntaxKind.ElseClause:
                 controls.append("else")
-            elif parent.kind == SyntaxKind.TimingControlStatement:
+            elif pk == SyntaxKind.TimingControlStatement:
                 controls.append(_syntax_signature(parent.timingControl))
             parent = parent.parent
         return " ".join(reversed(controls))
 
     def walk(node: Any, in_assertion: bool, in_assert_action: bool) -> bool:
         """Walk AST; return True if any forbidden simulation construct is found in subtree."""
+        if node is None:
+            return False
         kind = getattr(node, "kind", None)
+
+        # A single identifier inside a macro must not authorize the entire expansion.
+        if syntax_clean and hasattr(node, "rawText"):
+            span = physical_span(node, macro=True)
+            if span is not None:
+                first = expansion_edges.get(span, (node.range.start,))[0]
+                expansion_edges[span] = (first, node.range.end)
+            return False
+        if syntax_clean and (kind.name.endswith(("AssignmentExpression", "incrementExpression", "decrementExpression"))
+                             or kind == SyntaxKind.StringLiteralExpression
+                             or (kind == SyntaxKind.InvocationExpression and node.left.kind != SyntaxKind.SystemName)):
+            impure_values.add(physical_span(node, macro=True))
 
         if kind in assertion_kinds:
             assertions[_assertion_context(node) + " " + _assertion_signature(node, kind)] += 1
@@ -354,6 +459,8 @@ def _collect_ast_safety_profile(
             approve(node, "parameter_values")
         elif kind == SyntaxKind.DelayedSequenceElement and in_assertion and not in_assert_action:
             approve(node.doubleHash, "cycle")
+        elif kind == SyntaxKind.DeferredAssertion and in_assertion and syntax_clean:
+            approve(node.finalKeyword, "deferred_final")
 
         if kind == SyntaxKind.ActionBlock:
             bad = False
@@ -405,10 +512,28 @@ def _collect_ast_safety_profile(
         if syntax_clean and not bad and (
             kind in register_macros or kind == SyntaxKind.AlwaysBlock and _event_control_is_sequential(node)
         ):
-            approve(node, "register_macro", macro=True)
+            span = physical_span(node, macro=True)
+            if span is not None:
+                expression_candidates.add((span, node.sourceRange.start, node.sourceRange.end, "register_macro"))
+        elif syntax_clean and not bad and kind in value_macro_kinds:
+            span = physical_span(node, macro=True)
+            if span is None:
+                return bad
+            parent = node.parent
+            in_attr = False
+            while parent is not None:
+                if parent.kind == SyntaxKind.AttributeInstance:
+                    in_attr = True
+                    break
+                parent = parent.parent
+            if not in_attr:
+                expression_candidates.add((span, node.sourceRange.start, node.sourceRange.end, "value_macro"))
         return bad
 
     walk(tree.root, False, False)
+    for span, first, last, category in expression_candidates:
+        if expansion_edges.get(span) == (first, last) and (category != "value_macro" or span not in impure_values):
+            approved_spans.add((*span, category))
 
     return {
         "unclosed_comment": unclosed_comment,
@@ -477,7 +602,7 @@ def _analyze_rtl_ast_safety_detail(
     filename: str = "rtl.sv",
     include_dirs: Sequence[str | Path] = (),
     defines: Sequence[str] = (),
-    _split_macros: Sequence[str] = (),
+    _split_macros: Sequence[tuple[str, tuple[tuple[str, bool], ...]]] = (),
 ) -> tuple[list[str], set[int], set[int], set[tuple[int, int, str]]]:
     """Compare AST safety profiles and return exact token spans approved for text checks."""
     if not _HAS_PYSLANG:
@@ -502,8 +627,12 @@ def _analyze_rtl_ast_safety_detail(
     for item, count in sorted(added_sim.items()):
         violations.append(f"ast: forbidden simulation construct ({count}x): {item}")
 
-    for macro in _split_macros:
-        off = [define for define in defines if define.partition("=")[0] != macro]
+    for macro, conditions in _split_macros:
+        flags = dict(conditions)
+        off = [define for define in defines if define.partition("=")[0] != macro
+               and flags.get(define.partition("=")[0], True)]
+        defined = {define.partition("=")[0] for define in off}
+        off.extend(name for name, enabled in conditions if enabled and name not in defined)
         on = [*off, next((define for define in defines if define.partition("=")[0] == macro), macro)]
         after_off = _behavioral_tokens(after_source, filename, include_dirs, off)
         after_on = _behavioral_tokens(after_source, filename, include_dirs, on)

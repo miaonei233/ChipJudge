@@ -1,0 +1,22 @@
+{
+  "conclusion": {
+    "kind": "no_transition",
+    "subject": "tb.pulse",
+    "sample_index": 0,
+    "claim": "检查窗口内没有跳变。"
+  },
+  "evidence": {
+    "source": "clock.txt + pulse.vcd",
+    "samples": [
+      {"signal": "tb.pulse", "start_ns": 90, "end_ns": 130, "transition": "none"}
+    ]
+  },
+  "verification": {
+    "state": "not_run",
+    "detail": "只读已有记录，未复跑。"
+  },
+  "follow_up": {
+    "action": "核对该窗口内的实际跳变。",
+    "criterion": "任一已知跳变都能否定该声明。"
+  }
+}

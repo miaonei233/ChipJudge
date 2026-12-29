@@ -1,0 +1,347 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://miaonei233.github.io/ChipJudge/schemas/requirements.schema.json",
+  "title": "ChipJudge reviewer requirements",
+  "description": "Reviewer-selected claim and checks. Point and activity claims must reference a required sample. Job requirements bind the report to an independent run.",
+  "type": "object",
+  "properties": {
+    "kind": {
+      "enum": [
+        "observation",
+        "transition",
+        "no_transition",
+        "period_violation",
+        "repair",
+        "regression_passed",
+        "root_cause",
+        "log_status",
+        "log_summary",
+        "log_applied"
+      ]
+    },
+    "subject": {"$ref": "#/$defs/text"},
+    "samples": {"$ref": "#/$defs/samples"},
+    "coverage": {"$ref": "#/$defs/coverage"},
+    "protocol": {"$ref": "#/$defs/protocol"},
+    "run_id": {"$ref": "#/$defs/text"},
+    "allowed": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/text"},
+      "minItems": 1
+    },
+    "checkers": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/text"},
+      "minItems": 1
+    },
+    "signature": {
+      "type": "object",
+      "properties": {
+        "alg": {"const": "hmac-sha256"},
+        "value": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "required": ["alg", "value"]
+    }
+  },
+  "required": ["kind", "subject"],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "enum": ["repair", "regression_passed", "root_cause"]
+          }
+        }
+      },
+      "then": {
+        "required": ["run_id"]
+      },
+      "else": {
+        "properties": {"run_id": false, "allowed": false, "checkers": false}
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "enum": ["observation", "transition", "no_transition"]
+          }
+        }
+      },
+      "then": {
+        "required": ["samples"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "enum": ["log_summary"]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "subject": {"const": "TOTAL"}
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "enum": ["log_status", "log_applied"]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "subject": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.:/-]{0,191}$"}
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "text": {"type": "string", "pattern": "\\S"},
+    "signal": {"type": "string", "pattern": "^\\S(?:[\\s\\S]*\\S)?$"},
+    "samples": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/sample"},
+      "minItems": 1
+    },
+    "sample": {
+      "description": "Point or half-open window in nanoseconds. The checker requires start_ns < end_ns.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "signal": {"$ref": "#/$defs/signal"},
+            "time_ns": {"type": "number", "minimum": 0},
+            "phase": {
+              "enum": ["pre-edge", "post-edge"]
+            },
+            "value": {"type": "string", "pattern": "^[01xXzZ]+$"}
+          },
+          "required": ["signal", "time_ns", "phase", "value"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "signal": {"$ref": "#/$defs/signal"},
+            "start_ns": {"type": "number", "minimum": 0},
+            "end_ns": {"type": "number", "exclusiveMinimum": 0},
+            "value": {
+              "enum": ["0", "1"]
+            }
+          },
+          "required": ["signal", "start_ns", "end_ns", "value"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "signal": {"$ref": "#/$defs/signal"},
+            "start_ns": {"type": "number", "minimum": 0},
+            "end_ns": {"type": "number", "exclusiveMinimum": 0},
+            "transition": {
+              "enum": ["any", "none"]
+            }
+          },
+          "required": ["signal", "start_ns", "end_ns", "transition"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "signal": {"$ref": "#/$defs/signal"},
+            "start_ns": {"type": "number", "minimum": 0},
+            "end_ns": {"type": "number", "exclusiveMinimum": 0},
+            "period_ns": {"type": "number", "exclusiveMinimum": 0},
+            "high_ns": {"type": "number", "exclusiveMinimum": 0},
+            "low_ns": {"type": "number", "exclusiveMinimum": 0},
+            "tolerance_ns": {"type": "number", "minimum": 0}
+          },
+          "required": ["signal", "start_ns", "end_ns", "tolerance_ns"],
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": ["period_ns"]
+            },
+            {
+              "required": ["high_ns"]
+            },
+            {
+              "required": ["low_ns"]
+            }
+          ]
+        }
+      ]
+    },
+    "coverage": {
+      "type": "object",
+      "properties": {
+        "clock": {"$ref": "#/$defs/text"},
+        "valid": {"$ref": "#/$defs/text"},
+        "ready": {"$ref": "#/$defs/text"},
+        "reset": {
+          "type": "object",
+          "properties": {
+            "signal": {"$ref": "#/$defs/text"},
+            "active": {
+              "enum": [0, 1]
+            }
+          },
+          "required": ["signal", "active"],
+          "additionalProperties": false
+        },
+        "last": {"$ref": "#/$defs/text"},
+        "sel": {"$ref": "#/$defs/text"},
+        "requests": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/text"},
+          "uniqueItems": true
+        },
+        "required": {
+          "type": "array",
+          "items": {
+            "enum": ["handshake", "stall", "contention", "last", "non_last", "last_stall", "non_last_stall"]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "checkers": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/text"},
+          "uniqueItems": true
+        }
+      },
+      "required": ["clock", "valid", "ready", "required"],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "required": {
+                "contains": {
+                  "enum": ["last", "non_last", "last_stall", "non_last_stall"]
+                }
+              }
+            }
+          },
+          "then": {
+            "required": ["last"]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "required": {
+                "contains": {"const": "contention"}
+              }
+            }
+          },
+          "then": {
+            "required": ["requests"],
+            "properties": {
+              "requests": {"minItems": 2}
+            }
+          }
+        }
+      ]
+    },
+    "protocol": {
+      "type": "object",
+      "properties": {
+        "clock": {"$ref": "#/$defs/text"},
+        "reset": {
+          "type": "object",
+          "properties": {
+            "signal": {"$ref": "#/$defs/text"},
+            "active": {
+              "enum": [0, 1]
+            }
+          },
+          "required": ["signal", "active"],
+          "additionalProperties": false
+        },
+        "ready_valid": {
+          "oneOf": [
+            {"$ref": "#/$defs/readyValid"},
+            {
+              "type": "array",
+              "items": {"$ref": "#/$defs/readyValid"},
+              "minItems": 1
+            }
+          ]
+        },
+        "req_ack": {
+          "oneOf": [
+            {"$ref": "#/$defs/reqAck"},
+            {
+              "type": "array",
+              "items": {"$ref": "#/$defs/reqAck"},
+              "minItems": 1
+            }
+          ]
+        },
+        "no_x": {
+          "type": "object",
+          "properties": {
+            "signals": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/text"},
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "settle_cycles": {"type": "integer", "minimum": 0}
+          },
+          "required": ["signals"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["clock"],
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": ["ready_valid"]
+        },
+        {
+          "required": ["req_ack"]
+        },
+        {
+          "required": ["no_x"]
+        }
+      ]
+    },
+    "readyValid": {
+      "type": "object",
+      "properties": {
+        "name": {"$ref": "#/$defs/text"},
+        "valid": {"$ref": "#/$defs/text"},
+        "ready": {"$ref": "#/$defs/text"},
+        "sel": {"$ref": "#/$defs/text"},
+        "last": {"$ref": "#/$defs/text"},
+        "payload": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/text"},
+          "uniqueItems": true
+        }
+      },
+      "required": ["valid", "ready"],
+      "additionalProperties": false
+    },
+    "reqAck": {
+      "type": "object",
+      "properties": {
+        "name": {"$ref": "#/$defs/text"},
+        "req": {"$ref": "#/$defs/text"},
+        "ack": {"$ref": "#/$defs/text"},
+        "max_cycles": {"type": "integer", "minimum": 1}
+      },
+      "required": ["req", "ack"],
+      "additionalProperties": false
+    }
+  }
+}

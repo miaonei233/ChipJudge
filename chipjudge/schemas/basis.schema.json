@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://miaonei233.github.io/ChipJudge/schemas/basis.schema.json",
+  "title": "ChipJudge review basis",
+  "description": "Independent period specification or job record. Job evidence may be incomplete when packed. Review checks run identity, digests, counts and outcomes.",
+  "type": "object",
+  "properties": {
+    "kind": {
+      "enum": ["period_violation", "repair", "regression_passed", "root_cause"]
+    },
+    "subject": {"$ref": "#/$defs/text"},
+    "start_ns": {"type": "number", "minimum": 0},
+    "end_ns": {"type": "number", "exclusiveMinimum": 0},
+    "period_ns": {"type": "number", "exclusiveMinimum": 0},
+    "tolerance_ns": {"type": "number", "minimum": 0},
+    "run_id": {"$ref": "#/$defs/text"},
+    "phase": {"$ref": "#/$defs/text", "description": "Repair review requires post_fix."},
+    "control_run_id": {"$ref": "#/$defs/text"},
+    "reproduced": {"type": "boolean"},
+    "isolated": {"type": "boolean"},
+    "fault_removed": {"type": "boolean"},
+    "normal_preserved": {"type": "boolean"},
+    "total": {"type": "integer", "minimum": 1},
+    "passed": {"type": "integer", "minimum": 0},
+    "failed": {"type": "integer", "minimum": 0},
+    "skipped": {"type": "integer", "minimum": 0},
+    "patch_sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+    "waveform_sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+    "checker_results": {
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/text"},
+      "additionalProperties": {
+        "enum": ["PASS", "FAIL", "SKIP"]
+      }
+    },
+    "hits": {
+      "type": "object",
+      "additionalProperties": {"type": "integer", "minimum": 0}
+    },
+    "signature": {
+      "type": "object",
+      "properties": {
+        "alg": {"const": "hmac-sha256"},
+        "value": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "required": ["alg", "value"]
+    }
+  },
+  "required": ["kind", "subject"],
+  "if": {
+    "properties": {
+      "kind": {
+        "enum": ["period_violation"]
+      }
+    }
+  },
+  "then": {
+    "required": ["start_ns", "end_ns", "period_ns", "tolerance_ns"],
+    "properties": {
+      "subject": {"type": "string", "pattern": "^\\S(?:[\\s\\S]*\\S)?$"}
+    }
+  },
+  "else": {
+    "required": ["run_id"]
+  },
+  "dependentRequired": {
+    "total": ["passed", "failed", "skipped"],
+    "passed": ["total", "failed", "skipped"],
+    "failed": ["total", "passed", "skipped"],
+    "skipped": ["total", "passed", "failed"]
+  },
+  "$defs": {
+    "text": {"type": "string", "pattern": "\\S"}
+  }
+}

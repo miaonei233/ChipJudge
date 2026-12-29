@@ -1,0 +1,3 @@
+RUN link_smoke
+PASS reset_check
+FAIL response_check

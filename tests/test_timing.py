@@ -102,7 +102,8 @@ class TimingTests(unittest.TestCase):
     def test_missing_pulse_or_stopped(self):
         missing = TRACE.replace("#13000\n1!\n#17000\n0!\n", "")
         self.assertIn("observed 20", self.verify(self.trace(missing), "FAIL", timing(period_ns=10)))
-        self.verify(self.trace(TRACE.replace("#30000", "#50000")), "ABSTAIN", timing(period_ns=10, end_ns=50))
+        # Truncated span of 27 ns without X/Z falsifies a 10 ns period (v0.9: FAIL, not ABSTAIN).
+        self.verify(self.trace(TRACE.replace("#30000", "#50000")), "FAIL", timing(period_ns=10, end_ns=50))
         self.verify(self.trace(TRACE), "ABSTAIN", timing(period_ns=10, start_ns=7, end_ns=10))
 
     def test_unknown_and_gaps(self):

@@ -1,0 +1,40 @@
+{
+  "conclusion": {
+    "kind": "observation",
+    "subject": "tb.pulse",
+    "claim": "100 ns 沿后脉冲为高。",
+    "sample_index": 0,
+    "value": "1"
+  },
+  "evidence": {
+    "source": "pulse.vcd",
+    "samples": [
+      {
+        "signal": "tb.pulse",
+        "time_ns": 100,
+        "phase": "post-edge",
+        "value": "1"
+      },
+      {
+        "signal": "tb.pulse",
+        "time_ns": 110,
+        "phase": "post-edge",
+        "value": "0"
+      },
+      {
+        "signal": "tb.pulse",
+        "time_ns": 130,
+        "phase": "post-edge",
+        "value": "0"
+      }
+    ]
+  },
+  "verification": {
+    "state": "not_run",
+    "detail": "只读现有波形，未复跑。"
+  },
+  "follow_up": {
+    "action": "核对两个脉冲。",
+    "criterion": "两个预期窗口都应为高。"
+  }
+}

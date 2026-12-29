@@ -131,31 +131,42 @@ def _timing(wave, path, item, start, end, where):
     measured = set()
     level = wave.value_at(path, start)
     edge = rise = None
+    known_since = start
     missing = "" if level in ("0", "1") else f"unknown level at {start} ns"
     failure = ""
 
-    def measure(key, a, b):
-        nonlocal failure, missing
+    def measure(key, a, b, *, clipped=False):
+        nonlocal failure
         if key not in targets:
             return
         lo, hi = limits[key]
-        duration = precision.subtract(b, a if a is not None else start)
-        if a is None or b == end:
-            # A clipped segment cannot count as a full cycle, or hide a stopped clock.
-            if duration > hi and not missing:
-                missing = f"truncated {key} exceeds {hi} ns"
+        origin = a if a is not None else known_since
+        duration = precision.subtract(b, origin)
+        if a is None or clipped:
+            # A known portion alone can exceed the upper bound. Never span X/Z.
+            if duration > hi and not failure:
+                failure = (f"{where}: truncated {key} from {origin} to {b} ns, "
+                           f"observed {duration} ns, exceeds {hi} ns")
         elif not lo <= duration <= hi:
             failure = (f"{where}: {key} from {a} to {b} ns, observed {duration} ns, "
                        f"expected {targets[key]} +/- {tol} ns")
         else:
             measured.add(key)
 
+    def finish_segment(t):
+        if level in ("0", "1"):
+            measure("period_ns", rise, t, clipped=True)
+            measure("high_ns" if level == "1" else "low_ns", edge, t, clipped=True)
+
     def observe(t, v):
-        nonlocal level, edge, rise, missing
+        nonlocal level, edge, rise, missing, known_since
         if v not in ("0", "1"):
+            finish_segment(t)
             missing = missing or f"unknown level at {t} ns ({v})"
             edge = rise = None
-        elif level in ("0", "1") and level != v:
+        elif level not in ("0", "1"):
+            known_since = t
+        elif level != v:
             measure("high_ns" if level == "1" else "low_ns", edge, t)
             if v == "1" and not failure:
                 measure("period_ns", rise, t)
@@ -167,9 +178,9 @@ def _timing(wave, path, item, start, end, where):
     wave.visit_changes(path, start, end, observe)
     if failure:
         return Result(Status.FAIL, failure)
-    measure("period_ns", rise, end)
-    if level in ("0", "1"):
-        measure("high_ns" if level == "1" else "low_ns", edge, end)
+    finish_segment(end)
+    if failure:
+        return Result(Status.FAIL, failure)
     if missing:
         return Result(Status.ABSTAIN, f"{where}: {missing}")
     for key in targets:
@@ -203,7 +214,7 @@ def _window(wave, path, item) -> Result:
                     verdict = Result(Status.FAIL, f"{where}: at {t} ns expected {expected}, observed {v}")
             elif previous is not None and previous != v:
                 if item["transition"] == "any":
-                    verdict = Result(Status.PASS)
+                    verdict = Result(Status.PASS, f"{where}: {previous}->{v} at {t} ns")
                 else:
                     verdict = Result(Status.FAIL, f"{where}: {previous}->{v} at {t} ns")
             previous = v
@@ -225,31 +236,51 @@ def check_samples(waveform, samples) -> Result:
     return replace(_check_samples(waveform, samples, isolate=True), scope="waveform_observations")
 
 
-def _check_samples(waveform, samples, *, isolate) -> Result:
+def _check_samples(waveform, samples, *, isolate, observations=None, period_probe=None, exact=False) -> Result:
     try:
         if not isinstance(samples, list) or not samples:
             raise ValueError("Expected a nonempty sample list")
         for i, item in enumerate(samples):
             _validate_sample(item, i)
+        if waveform is None:
+            raise ValueError("请通过 --waveform 提供本次 VCD 或 FST 波形。")
+        if exact and not Path(waveform).is_file():
+            raise ValueError(f"找不到波形文件 {Path(waveform).name}，请核对 --waveform 路径。")
         if isolate and Path(waveform).suffix.lower() == ".fst":
             from ._fst_worker import run_fst
-            return run_fst(waveform, samples=samples)
+            return run_fst(waveform, samples=samples, observations=observations, period_probe=period_probe,
+                           exact=exact)
         missing = ""
         with open_waveform(waveform, vcd_signals=(item["signal"] for item in samples)) as wave:
             bounds = wave.time_bounds_ns()
             if bounds is None:
                 raise ValueError("Missing waveform times")
-            for item in samples:
+            for index, item in enumerate(samples):
                 signal = item["signal"]
                 matches = wave.resolve_signal(signal)
+                if exact and matches != [signal]:
+                    missing = f"波形缺少唯一完整路径 {signal}，请核对导出范围或信号层级。"
+                    continue
                 if len(matches) != 1:
                     missing = f"{signal}: missing or ambiguous signal"
                     continue
                 if "start_ns" in item:
                     result = _window(wave, matches[0], item)
+                    if observations is not None:
+                        record = {k: str(v) for k, v in item.items() if k != "signal"}
+                        observations.append({"index": index, "signal": signal, "window": record,
+                                             "status": result.status.value, "reason": result.reason})
+                        # The reviewer may be checking that a violation actually exists.
+                        # Keep that result independent of the submitted sample verdict.
+                        if period_probe is not None and index == period_probe[0]:
+                            spec = {key: item[key] for key in ("signal", "start_ns", "end_ns")}
+                            spec.update(period_ns=Decimal(period_probe[1]), tolerance_ns=Decimal(period_probe[2]))
+                            check = _window(wave, matches[0], spec)
+                            observations[-1]["period_check"] = [check.status.value, check.reason]
                     if result.status == Status.FAIL:
                         return result
-                    missing = result.reason or missing
+                    if result.status == Status.ABSTAIN:
+                        missing = result.reason or missing
                     continue
                 t, phase = item["time_ns"], item["phase"]
                 where = f"{signal} at {t} ns ({phase})"
@@ -258,7 +289,11 @@ def _check_samples(waveform, samples, *, isolate) -> Result:
                     observed = wave.value_at(matches[0], t, before=phase == "pre-edge")
                 if not observed or not re.fullmatch("[01xz]+", observed):
                     missing = f"{where}: no unique four-state sample"
-                elif observed != item["value"].lower():
+                    continue
+                if observations is not None:
+                    observations.append({"index": index, "signal": signal, "time_ns": str(t),
+                                         "phase": phase, "observed": observed})
+                if observed != item["value"].lower():
                     return Result(Status.FAIL, f"{where}: expected {item['value']}, observed {observed}")
         return Result(Status.ABSTAIN, missing) if missing else Result(Status.PASS)
     except _INPUT_ERRORS as exc:

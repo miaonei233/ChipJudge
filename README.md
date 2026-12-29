@@ -11,7 +11,19 @@ English | [简体中文](README_zh.md)
 
 A report can score 4/4 and still get a counter value wrong. In v0.7, `review` scores the structure of an agent handoff and optionally checks its samples against a VCD or FST you supply. It reports the two results separately.
 
-The table covers the four standalone checks. For `review`, inspect `facts` separately. A score-only run also exits 0.
+> **Trust boundary (required reading)**: When unsigned, ChipJudge is a stateless local rule verifier and **does not authenticate input provenance** — keep `--requirements`, `--basis`, `--waveform`, `--log`, `--patch`, `--rtl-dir`, and `--allowed` outside the submitting AI's write permissions. For CI-backed workflows, use **`pack-basis --sign-key-env`** and **`review --verify-key-env`** (zero-dependency `hmac-sha256`) so any tampered or unsigned record is rejected.
+>
+> **v0.9.0–v0.9.5 updates**:
+> - `review` without any verification input now exits `3` by default. Pass `--score-only` explicitly to exit `0` on `4/4` or `2` on `< 4/4` (prefer `acceptance`, `patch_policy`, `facts`, and `support` over the 4-point structure score).
+> - `pack-basis`: build `basis.json` from waveform/patch digests, checker JSON, or JUnit XML (`--junit`), with optional `--sign-key-env` (`hmac-sha256`).
+> - `check-protocol`: deterministic pre-edge scanning for `ready_valid` (stall stability), `no_x` (post-reset unknown checks), and `req_ack` (orphan ack / timeout).
+> - `diff-stimulus`: verify before/after waveforms have identical initial state and transitions on selected input signals over `[start_ns, end_ns)`.
+> - `schema [report|requirements|basis|protocol]`: print shipped JSON Schema Draft 2020-12 definitions.
+> - `judge-patch` (`v0.9.3`): recursive `.svh` header-to-includer linked AST checking (numeric macro updates allowed only when all includers are in `--allowed`; unelaborated `generate if` branches with pre-existing simulation tasks remain a documented AST limitation).
+> - `review --requirements ... --patch ...` runs `check_patch` when `--rtl-dir` and `--allowed` (or `requirements.allowed`) are provided; cheating patches return `FAIL` (exit `2`). Otherwise `not_verified` explicitly lists `"patch_policy"`.
+> - `v0.9.5`: added [large waveform guide](docs/LARGE_WAVEFORMS.md), configurable `CHIPJUDGE_MAX_WAVE_BYTES` (default 200 MB, hard cap 2 GB), and VCD loader hot-loop optimization.
+
+The table covers the standalone check commands. For `review`, inspect `acceptance`, `patch_policy`, `facts`, and `support` separately.
 
 | Verdict | Text Output | Exit Code | Meaning |
 |---|---|---|---|
@@ -52,7 +64,7 @@ python -m pip install ".[ast,fst]"
 
 ### Reproduce a wrong reading in a 4/4 report
 
-Run from the v0.7.0 source directory. The first command checks the [sample report](examples/agent-report.json) for a conclusion, evidence, verification status and follow-up or closure. The second command needs the FST extra.
+Run from this source checkout. The first command checks the [sample report](examples/agent-report.json) for a conclusion, evidence, verification status and follow-up or closure. The second command needs the FST extra.
 
 ```bash
 python -m chipjudge review --report examples/agent-report.json
@@ -65,9 +77,34 @@ The first run scores 4/4 with no waveform verdict. The second should exit 2. At 
 波形采样 FAIL tb_counter.u_dut.cnt at 20 ns (post-edge): expected 00000010, observed 00000001
 结构 4/4
 未核验：正文、波形来源、根因及修复效果
+实测 [0] tb_counter.u_dut.cnt @ 20 ns (post-edge) = 00000001
 ```
 
 Add `--json` for `structure.items`, `facts` and `not_verified`. Without a waveform, `facts` is null. Only a waveform PASS sets `matched_checks` to the number of matching checks. Otherwise it is null. The prose can still be wrong. See the [report format and exit codes](AGENT_REVIEW.md).
+
+### v0.8 development checkout
+
+Run from this branch. The published v0.7.0 lacks this check. The sample matches 1, but the explicit conclusion claims 2. Expect 4/4, facts PASS, support FAIL and exit 2. See the [review guide](AGENT_REVIEW.md) for reviewer records and period specifications.
+
+```sh
+python -m chipjudge review --report examples/point-conflict.json --waveform tests/fixtures/counter.fst
+```
+
+### v0.8.2 · Verify one log statement
+
+From this checkout, check the [report](examples/log-report.json) against the [log](examples/checker.txt). Line 3 contradicts the report, so the command exits 2. [Formats and limits](AGENT_REVIEW.md#english-quick-reference)
+
+```sh
+python -m chipjudge review --report examples/log-report.json --log examples/checker.txt
+```
+
+### v0.8.1 · Check an omitted pulse
+
+This command finds the missing pulse at 120 ns and exits 2. The reviewer controls the requirements. Require `acceptance.status` to equal PASS. [Requirements and job records](AGENT_REVIEW.md#english-quick-reference)
+
+```sh
+python -m chipjudge review --report examples/pulse-report.json --waveform examples/pulse.vcd --requirements examples/pulse-requirements.json
+```
 
 ### Python API
 
@@ -138,16 +175,20 @@ Output (exit code `2`):
 
 | CLI Command | Python API |
 |---|---|
-| `chipjudge review --report report.json [--waveform run.vcd]` | `score_report(report)`, `review_report(report, waveform=None)` |
+| `chipjudge review --report report.json [--log run.log] [--waveform run.vcd] [--basis record.json] [--requirements rules.json] [--patch fix.patch] [--verify-key-env VAR]` | `score_report(report)`, `review_report(report, ...)` |
+| `chipjudge pack-basis --kind repair --subject s --run-id r [--waveform w] [--patch p] [--junit j.xml] [--sign-key-env VAR] [-o basis.json]` | `pack_basis(...)`, `sign_record(...)`, `verify_record(...)` |
 | `chipjudge judge-patch --rtl-dir rtl --patch fix.patch --allowed dut.sv` | `check_patch(root, patch, allowed)` |
 | `chipjudge check-samples --waveform run.vcd --samples samples.json` | `check_samples(waveform, samples)` |
+| `chipjudge check-protocol --waveform run.fst --config protocol.json` | `check_protocol(waveform, config)` |
 | `chipjudge check-coverage --waveform run.fst --config interface.json` | `check_coverage(waveform, config, hits=None)` |
+| `chipjudge diff-stimulus --before old.vcd --after new.vcd --signals clk rst_n --start-ns 0 --end-ns 100` | `diff_stimulus(before_wave, after_wave, signals, start_ns, end_ns)` |
 | `chipjudge check-hashes --root rtl --manifest hashes.json` | `check_hashes(root, expected)` |
+| `chipjudge schema [report\|requirements\|basis\|protocol]` | `importlib.resources.files("chipjudge.schemas")` |
 
 The package also exports `open_waveform`, `Result`, and `Status` for programmatic use.
 
-- `--json` is supported on all five CLI commands and matches `result.as_dict()`.
-- `--patch <file>` is optional on `check-samples`, `check-coverage`, and `check-hashes` (and required on `judge-patch`). When passed, its SHA-256 digest is recorded alongside the verdict in the audit log.
+- `--json` is supported on all verdict CLI commands and matches `result.as_dict()`.
+- `--patch <file>` is optional on `check-samples`, `check-protocol`, `check-coverage`, `diff-stimulus`, and `check-hashes` (and required on `judge-patch`). When passed, its SHA-256 digest is recorded alongside the verdict in the audit log.
 
 ## Check Reference
 
@@ -162,7 +203,7 @@ Applies a unified diff to a **temporary copy** while keeping the original source
 
 ### `check-samples` — Four-State Points, Windows & Clock Timing
 
-Reads VCD or FST waveforms up to `200,000,000` bytes (200 MB). Larger files are rejected with `ABSTAIN`.
+Reads VCD or FST waveforms up to `200,000,000` bytes (200 MB) by default (configurable up to 2 GB via `CHIPJUDGE_MAX_WAVE_BYTES`; see [large waveform guide](docs/LARGE_WAVEFORMS.md) for `vcd2fst`, FSDB slicing, and `$dumpoff` caveats). Larger files are rejected with `ABSTAIN`.
 
 - **Point samples**: Must specify `phase` — `pre-edge` (before updates at `time_ns`) or `post-edge` (after updates settle at `time_ns`):
   ```json

@@ -1,0 +1,20 @@
+{
+  "conclusion": {
+    "kind": "repair",
+    "subject": "pulse-enable",
+    "claim": "已消除多余脉冲，正常脉冲保留。"
+  },
+  "evidence": {
+    "source": "demo pulse checks",
+    "observation": "已对照故障窗口与正常窗口。"
+  },
+  "verification": {
+    "state": "run",
+    "run_id": "demo-42",
+    "detail": "提交者报告修后两项均通过。"
+  },
+  "follow_up": {
+    "scope": "本次作业的两个检查窗口",
+    "basis": "由审核方提供对应作业的检查结果。"
+  }
+}
